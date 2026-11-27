@@ -1,2 +1,8 @@
 # Puzzle inputs are personal and should not be published (examples are fine)
 input.txt
+
+.DS_Store
+problem.txt
+
+# Compiled binaries
+/2024/p2/solution
