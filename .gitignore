@@ -6,3 +6,10 @@ problem.txt
 
 # Compiled binaries
 /2024/p2/solution
+
+# Local secrets & Python cache
+.aoc-session
+.env
+__pycache__/
+*.pyc
+*.class

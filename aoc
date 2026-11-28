@@ -1,0 +1,2074 @@
+#!/usr/bin/env python3
+"""Advent of Code CLI helper for human37/advent-of-code."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import getpass
+import html as html_lib
+from html.parser import HTMLParser
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+from typing import Any
+import urllib.error
+import urllib.request
+
+REPO_ROOT = Path(__file__).resolve().parent
+USER_AGENT = "github.com/human37/advent-of-code (ammonx9@gmail.com)"
+SESSION_FILE = Path.home() / ".config" / "aoc" / "session"
+EST_TZ = timezone(timedelta(hours=-5))
+
+SUPPORTED_LANGUAGES = ("python", "java", "go")
+LANGUAGE_ALIASES = {
+    "py": "python",
+    "python": "python",
+    "java": "java",
+    "go": "go",
+}
+
+
+class AocError(Exception):
+    """User-facing error with an actionable message."""
+
+
+@dataclass(frozen=True)
+class ProblemTarget:
+    year: int
+    day: int
+
+    def problem_dir(self, repo_root: Path = REPO_ROOT) -> Path:
+        return repo_root / str(self.year) / f"p{self.day}"
+
+    def label(self) -> str:
+        return f"{self.year}/p{self.day}"
+
+
+@dataclass(frozen=True)
+class CodeBlock:
+    index: int
+    article_index: int
+    text: str
+    context: str
+
+
+@dataclass(frozen=True)
+class SolutionEntry:
+    lang: str
+    part: int | None
+    path: Path
+    display_name: str
+
+
+@dataclass(frozen=True)
+class PickItem:
+    value: Any
+    label: str
+    preview: str | None = None
+
+
+def is_interactive() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def color_enabled() -> bool:
+    return sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def style(text: str, code: str) -> str:
+    if not color_enabled():
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+
+def fzf_available(no_fzf: bool = False) -> bool:
+    if no_fzf or os.environ.get("AOC_NO_FZF"):
+        return False
+    return shutil.which("fzf") is not None
+
+
+def _choose_item_fallback(items: list[PickItem], *, header: str) -> PickItem | None:
+    print(f"\n{style(header, '1;36')}")
+    for idx, item in enumerate(items, start=1):
+        print(f"  {idx}) {item.label}")
+
+    while True:
+        try:
+            raw = input(f"Select [1-{len(items)}, Enter=1, q=cancel]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return None
+        if not raw:
+            return items[0]
+        if raw.lower() in ("q", "quit", "c", "cancel"):
+            return None
+        if raw.isdigit():
+            choice = int(raw)
+            if 1 <= choice <= len(items):
+                return items[choice - 1]
+        print(f"Enter a number between 1 and {len(items)}, or 'q' to cancel.")
+
+
+def choose_item(
+    items: list[PickItem],
+    *,
+    header: str,
+    prompt: str = "❯ ",
+    no_fzf: bool = False,
+) -> PickItem | None:
+    if not items:
+        return None
+
+    if not fzf_available(no_fzf):
+        return _choose_item_fallback(items, header=header)
+
+    has_preview = any(item.preview is not None for item in items)
+    payload = "\n".join(f"{idx}\t{item.label}" for idx, item in enumerate(items)) + "\n"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cmd = [
+            "fzf",
+            "--height=50%",
+            "--min-height=12",
+            "--layout=reverse",
+            "--border=rounded",
+            "--info=inline",
+            "--ansi",
+            "--delimiter=\t",
+            "--with-nth=2..",
+            f"--prompt={prompt}",
+            "--pointer=▶",
+            f"--header={header}",
+        ]
+        if has_preview:
+            for idx, item in enumerate(items):
+                (Path(tmpdir) / f"{idx}.txt").write_text(
+                    item.preview or "(no preview)", encoding="utf-8"
+                )
+            cmd.extend(
+                [
+                    f"--preview=cat {shlex.quote(tmpdir)}/{{1}}.txt",
+                    "--preview-window=right,55%,wrap,border-left",
+                ]
+            )
+
+        proc = subprocess.run(
+            cmd,
+            input=payload,
+            stdout=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+
+    if proc.returncode in (1, 130):
+        return None
+    if proc.returncode != 0:
+        return _choose_item_fallback(items, header=header)
+
+    selected = proc.stdout.rstrip("\r\n")
+    if not selected:
+        return None
+    idx_str = selected.split("\t", 1)[0]
+    if not idx_str.isdigit():
+        return None
+    idx = int(idx_str)
+    if 0 <= idx < len(items):
+        return items[idx]
+    return None
+
+
+def clean_session_token(raw: str) -> str:
+    token = raw.strip()
+    if token.startswith("session="):
+        token = token[len("session="):].strip()
+    return token
+
+
+def load_session(
+    repo_root: Path = REPO_ROOT,
+    session_file: Path | None = None,
+) -> tuple[str | None, str | None]:
+    env_token = clean_session_token(os.environ.get("AOC_SESSION", ""))
+    if env_token:
+        return env_token, "env:AOC_SESSION"
+
+    cfg_file = session_file if session_file is not None else SESSION_FILE
+    if cfg_file.is_file():
+        file_token = clean_session_token(cfg_file.read_text(encoding="utf-8"))
+        if file_token:
+            return file_token, str(cfg_file)
+
+    repo_session = repo_root / ".aoc-session"
+    if repo_session.is_file():
+        repo_token = clean_session_token(repo_session.read_text(encoding="utf-8"))
+        if repo_token:
+            return repo_token, str(repo_session)
+
+    return None, None
+
+
+def infer_from_cwd(repo_root: Path, cwd: Path) -> tuple[int | None, int | None]:
+    try:
+        rel = cwd.resolve().relative_to(repo_root.resolve())
+    except ValueError:
+        return None, None
+
+    parts = rel.parts
+    if not parts or not re.fullmatch(r"\d{4}", parts[0]):
+        return None, None
+
+    year = int(parts[0])
+    if len(parts) >= 2:
+        match = re.fullmatch(r"p(\d{1,2})", parts[1])
+        if match:
+            return year, int(match.group(1))
+    return year, None
+
+
+def find_latest_year(repo_root: Path) -> int | None:
+    years: list[int] = []
+    if not repo_root.is_dir():
+        return None
+    for entry in repo_root.iterdir():
+        if entry.is_dir() and re.fullmatch(r"\d{4}", entry.name):
+            years.append(int(entry.name))
+    return max(years) if years else None
+
+
+def list_existing_problems(repo_root: Path) -> list[ProblemTarget]:
+    candidates: list[tuple[int, int]] = []
+    if not repo_root.is_dir():
+        return []
+    for year_dir in repo_root.iterdir():
+        if not (year_dir.is_dir() and re.fullmatch(r"\d{4}", year_dir.name)):
+            continue
+        year = int(year_dir.name)
+        for day_dir in year_dir.iterdir():
+            if not day_dir.is_dir():
+                continue
+            match = re.fullmatch(r"p(\d{1,2})", day_dir.name)
+            if match:
+                day = int(match.group(1))
+                if 1 <= day <= 25:
+                    candidates.append((year, day))
+    candidates.sort(reverse=True)
+    return [ProblemTarget(year, day) for year, day in candidates]
+
+
+def find_latest_problem(repo_root: Path) -> ProblemTarget | None:
+    problems = list_existing_problems(repo_root)
+    return problems[0] if problems else None
+
+
+def current_aoc_year(repo_root: Path, now_est: datetime | None = None) -> int:
+    now = now_est or datetime.now(EST_TZ)
+    if now.month == 12:
+        return now.year
+    return find_latest_year(repo_root) or now.year
+
+
+def validate_target(year: int, day: int) -> ProblemTarget:
+    if year < 2015:
+        raise AocError(f"Invalid year {year}: Advent of Code started in 2015.")
+    if not 1 <= day <= 25:
+        raise AocError(f"Invalid day {day}: must be between 1 and 25.")
+    return ProblemTarget(year, day)
+
+
+def normalize_target_args(
+    positional: list[int],
+    year_opt: int | None,
+    day_opt: int | None,
+) -> list[int]:
+    if year_opt is None and day_opt is None:
+        return positional
+    if positional:
+        if year_opt is not None and day_opt is None and len(positional) == 1:
+            return [year_opt, positional[0]]
+        if day_opt is not None and year_opt is None and len(positional) == 1:
+            return [positional[0], day_opt]
+        raise AocError("Do not mix --year/--day flags with positional year/day arguments.")
+    if year_opt is not None and day_opt is not None:
+        return [year_opt, day_opt]
+    if day_opt is not None:
+        return [day_opt]
+    raise AocError("--year requires a day (pass --day or a positional day).")
+
+
+def resolve_target(
+    repo_root: Path,
+    cwd: Path,
+    args_pos: list[int],
+    *,
+    mode: str,
+    now_est: datetime | None = None,
+) -> ProblemTarget:
+    if len(args_pos) > 2:
+        raise AocError("Expected at most two positional arguments: [year] [day].")
+    if len(args_pos) == 2:
+        return validate_target(args_pos[0], args_pos[1])
+    if len(args_pos) == 1:
+        day = args_pos[0]
+        cwd_year, _ = infer_from_cwd(repo_root, cwd)
+        year = cwd_year if cwd_year is not None else current_aoc_year(repo_root, now_est)
+        return validate_target(year, day)
+
+    cwd_year, cwd_day = infer_from_cwd(repo_root, cwd)
+    if cwd_year is not None and cwd_day is not None:
+        return validate_target(cwd_year, cwd_day)
+
+    if mode in ("run", "problem", "copy-p1", "lang"):
+        latest = find_latest_problem(repo_root)
+        if latest is None:
+            raise AocError(
+                "No existing problem directories found. Pull one first, e.g.: aoc pull 2025 1"
+            )
+        print(f"Auto-selected latest problem: {latest.label()}", file=sys.stderr)
+        return latest
+
+    if mode == "pull":
+        now = now_est or datetime.now(EST_TZ)
+        if now.month == 12 and 1 <= now.day <= 25:
+            return validate_target(now.year, now.day)
+        latest = find_latest_problem(repo_root)
+        if latest is not None:
+            next_year = latest.year if latest.day < 25 else latest.year + 1
+            next_day = latest.day + 1 if latest.day < 25 else 1
+            hint = f" Pass year and day, e.g.: aoc pull {next_year} {next_day}"
+        else:
+            hint = " Pass year and day, e.g.: aoc pull 2025 1"
+        raise AocError(f"Could not infer problem from current directory.{hint}")
+
+    raise AocError(f"Unknown resolution mode: {mode}")
+
+
+def normalize_language(raw: str) -> str:
+    key = raw.strip().lower()
+    if key in LANGUAGE_ALIASES:
+        return LANGUAGE_ALIASES[key]
+    supported = ", ".join(SUPPORTED_LANGUAGES)
+    raise AocError(f"Unsupported language '{raw}'. Choose from: {supported}.")
+
+
+def discover_solutions(pdir: Path, lang: str | None = None) -> list[SolutionEntry]:
+    languages = [normalize_language(lang)] if lang is not None else list(SUPPORTED_LANGUAGES)
+    entries: list[SolutionEntry] = []
+
+    for current_lang in languages:
+        structured: list[SolutionEntry] = []
+        if current_lang == "python":
+            for part in (1, 2):
+                candidate = pdir / f"p{part}.py"
+                if candidate.is_file():
+                    structured.append(SolutionEntry("python", part, candidate, candidate.name))
+            if structured:
+                entries.extend(structured)
+            elif (pdir / "solution.py").is_file():
+                legacy = pdir / "solution.py"
+                entries.append(SolutionEntry("python", None, legacy, legacy.name))
+        elif current_lang == "java":
+            for part in (1, 2):
+                candidate = pdir / f"P{part}.java"
+                if candidate.is_file():
+                    structured.append(SolutionEntry("java", part, candidate, candidate.name))
+            if structured:
+                entries.extend(structured)
+            elif (pdir / "Solution.java").is_file():
+                legacy = pdir / "Solution.java"
+                entries.append(SolutionEntry("java", None, legacy, legacy.name))
+        elif current_lang == "go":
+            for part in (1, 2):
+                mod_main = pdir / f"p{part}" / "main.go"
+                flat_go = pdir / f"p{part}.go"
+                if mod_main.is_file():
+                    structured.append(
+                        SolutionEntry("go", part, mod_main, f"p{part}/main.go")
+                    )
+                elif flat_go.is_file():
+                    structured.append(SolutionEntry("go", part, flat_go, flat_go.name))
+            if structured:
+                entries.extend(structured)
+            elif (pdir / "solution.go").is_file():
+                legacy = pdir / "solution.go"
+                entries.append(SolutionEntry("go", None, legacy, legacy.name))
+
+    return entries
+
+
+def read_preview_lines(path: Path, max_lines: int = 35) -> str:
+    if not path.is_file():
+        return "(file missing)"
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        return f"(unable to read: {exc})"
+    if not lines:
+        return "(empty file)"
+    head = lines[:max_lines]
+    if len(lines) > max_lines:
+        head.append(f"... ({len(lines) - max_lines} more lines)")
+    return "\n".join(head)
+
+
+def pick_problem(
+    repo_root: Path,
+    *,
+    header: str,
+    no_fzf: bool = False,
+) -> ProblemTarget | None:
+    problems = list_existing_problems(repo_root)
+    if not problems:
+        raise AocError("No existing problem directories found. Pull one first, e.g.: aoc pull 2025 1")
+
+    items: list[PickItem] = []
+    for target in problems:
+        pdir = target.problem_dir(repo_root)
+        entries = discover_solutions(pdir)
+        langs = sorted({e.lang for e in entries})
+        tags: list[str] = list(langs)
+        if (pdir / "input.txt").is_file():
+            tags.append("input")
+        if (pdir / "example-input.txt").is_file():
+            tags.append("example")
+        meta = f"[{', '.join(tags)}]" if tags else "[empty]"
+        label = f"{target.label():<10} {meta}"
+
+        file_list = ", ".join(sorted(p.name for p in pdir.iterdir()))
+        preview_parts = [f"Directory: {pdir}", f"Files: {file_list or '(none)'}"]
+        prob_file = pdir / "problem.txt"
+        ex_file = pdir / "example-input.txt"
+        if prob_file.is_file():
+            preview_parts.append("\n--- problem.txt ---")
+            preview_parts.append(read_preview_lines(prob_file, max_lines=30))
+        elif ex_file.is_file():
+            preview_parts.append("\n--- example-input.txt ---")
+            preview_parts.append(read_preview_lines(ex_file, max_lines=30))
+        items.append(PickItem(target, label, "\n".join(preview_parts)))
+
+    chosen = choose_item(items, header=header, no_fzf=no_fzf)
+    return chosen.value if chosen else None
+
+
+def pick_language(*, no_fzf: bool = False, header: str = "Select solution language") -> str | None:
+    items = [
+        PickItem(
+            "python",
+            "python   (p1.py / p2.py)",
+            "Language: Python 3\n\nFiles created:\n  - p1.py\n  - p2.py\n\nRun command:\n  python3 p1.py <input>",
+        ),
+        PickItem(
+            "java",
+            "java     (P1.java / P2.java)",
+            "Language: Java (11+ single-file source runner)\n\nFiles created:\n  - P1.java\n  - P2.java\n\nRun command:\n  java P1.java <input>",
+        ),
+        PickItem(
+            "go",
+            "go       (p1/main.go / p2/main.go + go.mod)",
+            "Language: Go\n\nFiles created:\n  - go.mod\n  - p1/main.go\n  - p2/main.go\n\nRun command:\n  go run ./p1 <input>",
+        ),
+    ]
+    chosen = choose_item(items, header=header, no_fzf=no_fzf)
+    return chosen.value if chosen else None
+
+
+def pick_year_and_day(
+    repo_root: Path,
+    *,
+    no_fzf: bool = False,
+    now_est: datetime | None = None,
+) -> ProblemTarget | None:
+    now = now_est or datetime.now(EST_TZ)
+    max_year = max(now.year, find_latest_year(repo_root) or now.year)
+    year_items: list[PickItem] = []
+    for year in range(max_year, 2014, -1):
+        ydir = repo_root / str(year)
+        existing_days = []
+        if ydir.is_dir():
+            for child in ydir.iterdir():
+                if child.is_dir() and re.fullmatch(r"p(\d{1,2})", child.name):
+                    existing_days.append(child.name)
+        note = f"({len(existing_days)} day(s) local)" if existing_days else ""
+        preview = (
+            f"Year {year}\nLocal folders: {', '.join(sorted(existing_days))}"
+            if existing_days
+            else f"Year {year}\nNo local puzzle directories yet."
+        )
+        year_items.append(PickItem(year, f"{year}  {note}".rstrip(), preview))
+
+    chosen_year = choose_item(year_items, header="Select Advent of Code year", no_fzf=no_fzf)
+    if chosen_year is None:
+        return None
+    year = chosen_year.value
+
+    day_items: list[PickItem] = []
+    for day in range(1, 26):
+        target = ProblemTarget(year, day)
+        pdir = target.problem_dir(repo_root)
+        if pdir.is_dir():
+            langs = sorted({e.lang for e in discover_solutions(pdir)})
+            status = f"✓ pulled ({', '.join(langs)})" if langs else "✓ pulled"
+            preview = f"{target.label()}\n\n--- problem.txt ---\n{read_preview_lines(pdir / 'problem.txt', 25)}"
+        else:
+            status = ""
+            preview = f"{target.label()}\nNot pulled locally yet."
+        day_items.append(PickItem(day, f"Day {day:2d}  {status}".rstrip(), preview))
+
+    chosen_day = choose_item(day_items, header=f"Select day for {year}", no_fzf=no_fzf)
+    if chosen_day is None:
+        return None
+    return validate_target(year, chosen_day.value)
+
+
+def pick_input_choice(
+    pdir: Path,
+    *,
+    no_fzf: bool = False,
+) -> tuple[str, Path | None] | None:
+    items: list[PickItem] = []
+    ex_file = pdir / "example-input.txt"
+    in_file = pdir / "input.txt"
+
+    if ex_file.is_file():
+        items.append(
+            PickItem(
+                ("single", ex_file),
+                "example-input.txt   (example)",
+                read_preview_lines(ex_file, max_lines=40),
+            )
+        )
+    if in_file.is_file():
+        items.append(
+            PickItem(
+                ("single", in_file),
+                "input.txt           (real puzzle input)",
+                read_preview_lines(in_file, max_lines=40),
+            )
+        )
+    if ex_file.is_file() and in_file.is_file():
+        both_preview = (
+            "--- example-input.txt ---\n"
+            + read_preview_lines(ex_file, max_lines=15)
+            + "\n\n--- input.txt ---\n"
+            + read_preview_lines(in_file, max_lines=15)
+        )
+        items.append(
+            PickItem(
+                ("both", None),
+                "both                (example-input.txt then input.txt)",
+                both_preview,
+            )
+        )
+
+    for extra in sorted(pdir.glob("*.txt")):
+        if extra.name in ("problem.txt", "example-input.txt", "input.txt"):
+            continue
+        items.append(
+            PickItem(
+                ("single", extra),
+                f"{extra.name:<19} (custom file)",
+                read_preview_lines(extra, max_lines=40),
+            )
+        )
+
+    if not items:
+        raise AocError(f"No input .txt files found in {pdir}. Run 'aoc pull' first.")
+
+    chosen = choose_item(items, header=f"Select input for {pdir.parent.name}/{pdir.name}", no_fzf=no_fzf)
+    return chosen.value if chosen else None
+
+
+def pick_solution_choice(
+    entries: list[SolutionEntry],
+    *,
+    no_fzf: bool = False,
+    header: str = "Select solution script to run",
+) -> list[SolutionEntry] | None:
+    if len(entries) <= 1:
+        return entries
+    items: list[PickItem] = [
+        PickItem(
+            entries,
+            f"all ({', '.join(e.display_name for e in entries)})",
+            "Will run sequentially:\n" + "\n".join(f"  - {e.display_name} [{e.lang}]" for e in entries),
+        )
+    ]
+    for entry in entries:
+        items.append(
+            PickItem(
+                [entry],
+                f"{entry.display_name:<15} [{entry.lang}]",
+                read_preview_lines(entry.path, max_lines=40),
+            )
+        )
+    chosen = choose_item(items, header=header, no_fzf=no_fzf)
+    return chosen.value if chosen else None
+
+
+class ProblemParser(HTMLParser):
+    """Extract clean readable problem text and code blocks from AoC puzzle HTML."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.articles: list[str] = []
+        self.code_blocks: list[CodeBlock] = []
+        self.answers: list[str] = []
+
+        self._in_article = False
+        self._article_index = -1
+        self._article_chunks: list[tuple[str, str]] = []
+
+        self._in_pre = False
+        self._pre_buf: list[str] = []
+
+        self._block_tag: str | None = None
+        self._inline_buf: list[str] = []
+        self._plain_buf: list[str] = []
+        self._inline_code_depth = 0
+        self._em_stack: list[bool] = []
+
+        self._outside_p = False
+        self._outside_p_buf: list[str] = []
+
+        self._last_p_context = ""
+        self._context_tail: list[str] = []
+
+    def _current_context(self) -> str:
+        parts = [self._last_p_context, *self._context_tail]
+        return " ".join(p for p in parts if p).strip()
+
+    def _flush_block(self) -> None:
+        if self._block_tag is None:
+            return
+        rendered_raw = re.sub(r"\s+", " ", "".join(self._inline_buf)).strip()
+        plain = re.sub(r"\s+", " ", "".join(self._plain_buf)).strip()
+        tag = self._block_tag
+        self._block_tag = None
+        self._inline_buf.clear()
+        self._plain_buf.clear()
+        self._inline_code_depth = 0
+        self._em_stack.clear()
+
+        if not rendered_raw:
+            return
+
+        if tag == "h2":
+            self._article_chunks.append(("h2", rendered_raw))
+            self._last_p_context = plain
+            self._context_tail.clear()
+        elif tag == "p":
+            wrapped = textwrap.fill(
+                rendered_raw,
+                width=90,
+                break_long_words=False,
+                break_on_hyphens=False,
+            )
+            self._article_chunks.append(("p", wrapped))
+            self._last_p_context = plain
+            self._context_tail.clear()
+        elif tag == "li":
+            wrapped = textwrap.fill(
+                rendered_raw,
+                width=90,
+                initial_indent="- ",
+                subsequent_indent="  ",
+                break_long_words=False,
+                break_on_hyphens=False,
+            )
+            self._article_chunks.append(("li", wrapped))
+            self._context_tail.append(plain)
+
+    def _finalize_article(self) -> str:
+        out: list[str] = []
+        prev_kind: str | None = None
+        for kind, chunk in self._article_chunks:
+            if out:
+                sep = "\n" if (kind == "li" and prev_kind == "li") else "\n\n"
+                out.append(sep)
+            out.append(chunk)
+            prev_kind = kind
+        return "".join(out)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_dict = dict(attrs)
+        if tag == "article":
+            classes = (attr_dict.get("class") or "").split()
+            if "day-desc" in classes or not attr_dict.get("class"):
+                self._in_article = True
+                self._article_index += 1
+                self._article_chunks = []
+                self._last_p_context = ""
+                self._context_tail.clear()
+                return
+
+        if not self._in_article:
+            if tag == "p":
+                self._outside_p = True
+                self._outside_p_buf.clear()
+            return
+
+        if tag == "pre":
+            self._flush_block()
+            self._in_pre = True
+            self._pre_buf.clear()
+            return
+
+        if self._in_pre:
+            # Never emit markdown formatting inside <pre>; AoC puts <em> highlights here.
+            return
+
+        if tag in ("h2", "p", "li"):
+            if self._block_tag == "li" and tag == "p":
+                if self._inline_buf and not self._inline_buf[-1].endswith(" "):
+                    self._inline_buf.append(" ")
+                    self._plain_buf.append(" ")
+                return
+            self._flush_block()
+            self._block_tag = tag
+            self._inline_buf.clear()
+            self._plain_buf.clear()
+            return
+
+        if tag == "code":
+            self._inline_code_depth += 1
+            if self._inline_code_depth == 1:
+                self._inline_buf.append("`")
+        elif tag == "em":
+            should_mark = self._inline_code_depth == 0
+            self._em_stack.append(should_mark)
+            if should_mark:
+                self._inline_buf.append("**")
+        elif tag == "br" and self._block_tag is not None:
+            self._inline_buf.append(" ")
+            self._plain_buf.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "article" and self._in_article:
+            self._flush_block()
+            self.articles.append(self._finalize_article())
+            self._in_article = False
+            self._article_chunks = []
+            return
+
+        if not self._in_article:
+            if tag == "p" and self._outside_p:
+                self._outside_p = False
+                text = re.sub(r"\s+", " ", "".join(self._outside_p_buf)).strip()
+                self._outside_p_buf.clear()
+                if "Your puzzle answer was" in text:
+                    self.answers.append(text)
+            return
+
+        if tag == "pre" and self._in_pre:
+            self._in_pre = False
+            raw = "".join(self._pre_buf)
+            self._pre_buf.clear()
+            normalized = raw.lstrip("\n").rstrip("\n")
+            if normalized.strip():
+                block_text = normalized + "\n"
+                self.code_blocks.append(
+                    CodeBlock(
+                        index=len(self.code_blocks) + 1,
+                        article_index=self._article_index,
+                        text=block_text,
+                        context=self._current_context(),
+                    )
+                )
+                self._article_chunks.append(("pre", f"```\n{block_text}```"))
+            return
+
+        if self._in_pre:
+            return
+
+        if tag == "code":
+            if self._inline_code_depth > 0:
+                if self._inline_code_depth == 1:
+                    self._inline_buf.append("`")
+                self._inline_code_depth -= 1
+        elif tag == "em":
+            if self._em_stack:
+                marked = self._em_stack.pop()
+                if marked:
+                    self._inline_buf.append("**")
+        elif tag in ("h2", "p", "li"):
+            if tag == "p" and self._block_tag == "li":
+                return
+            if self._block_tag == tag:
+                self._flush_block()
+
+    def handle_data(self, data: str) -> None:
+        if not self._in_article:
+            if self._outside_p:
+                self._outside_p_buf.append(data)
+            return
+        if self._in_pre:
+            self._pre_buf.append(data)
+            return
+        if self._block_tag is not None:
+            self._inline_buf.append(data)
+            self._plain_buf.append(data)
+
+
+def parse_problem_html(html: str) -> tuple[str, list[CodeBlock]]:
+    parser = ProblemParser()
+    parser.feed(html)
+    parser.close()
+
+    if not parser.articles:
+        raise AocError("Could not find any puzzle description (<article class='day-desc'>) in HTML.")
+
+    sections = list(parser.articles)
+    body = ("\n\n" + "=" * 60 + "\n\n").join(sections)
+
+    footer_notes: list[str] = []
+    if parser.answers:
+        footer_notes.extend(parser.answers)
+    if len(parser.articles) == 1:
+        footer_notes.append(
+            "[Part 2 not unlocked yet — re-run 'aoc pull' after solving Part 1 to fetch Part 2.]"
+        )
+
+    if footer_notes:
+        body = body + "\n\n" + "=" * 60 + "\n\n" + "\n".join(footer_notes)
+
+    return body + "\n", parser.code_blocks
+
+
+def pick_example_block(
+    blocks: list[CodeBlock],
+    explicit_index: int | None = None,
+) -> CodeBlock | None:
+    if explicit_index is not None:
+        if not 1 <= explicit_index <= len(blocks):
+            raise AocError(
+                f"Example index {explicit_index} out of range "
+                f"(found {len(blocks)} code block(s))."
+            )
+        return blocks[explicit_index - 1]
+
+    if not blocks:
+        return None
+
+    part1_blocks = [b for b in blocks if b.article_index == 0]
+    cue = re.compile(r"\b(for example|example|suppose|consider)\b", re.IGNORECASE)
+    for block in part1_blocks:
+        if cue.search(block.context):
+            return block
+
+    if part1_blocks:
+        return part1_blocks[0]
+    return blocks[0]
+
+
+def render_solution_template(part: int, lang: str = "python") -> str:
+    norm = normalize_language(lang)
+    if norm == "python":
+        return textwrap.dedent(
+            f"""\
+            from pathlib import Path
+            import sys
+
+
+            def get_input_path() -> Path:
+                if len(sys.argv) > 1:
+                    return Path(sys.argv[1])
+                return Path(__file__).with_name("input.txt")
+
+
+            def parse_input(path: Path) -> list[str]:
+                return path.read_text().splitlines()
+
+
+            def solve(data: list[str]):
+                # TODO: implement part {part}
+                return None
+
+
+            def main() -> None:
+                path = get_input_path()
+                data = parse_input(path)
+                result = solve(data)
+                print(f"Part {part} ({{path.name}}): {{result}}")
+
+
+            if __name__ == "__main__":
+                main()
+            """
+        )
+
+    if norm == "java":
+        return textwrap.dedent(
+            f"""\
+            import java.io.IOException;
+            import java.nio.file.Files;
+            import java.nio.file.Path;
+            import java.util.List;
+
+            public class P{part} {{
+                private static Path getInputPath(String[] args) {{
+                    if (args.length > 0) {{
+                        return Path.of(args[0]);
+                    }}
+                    return Path.of("input.txt");
+                }}
+
+                private static List<String> parseInput(Path path) throws IOException {{
+                    return Files.readAllLines(path);
+                }}
+
+                private static Object solve(List<String> lines) {{
+                    // TODO: implement part {part}
+                    return null;
+                }}
+
+                public static void main(String[] args) throws IOException {{
+                    Path path = getInputPath(args);
+                    List<String> lines = parseInput(path);
+                    Object result = solve(lines);
+                    System.out.println("Part {part} (%s): %s".formatted(path.getFileName(), result));
+                }}
+            }}
+            """
+        )
+
+    if norm == "go":
+        return textwrap.dedent(
+            f"""\
+            package main
+
+            import (
+            \t"fmt"
+            \t"os"
+            \t"path/filepath"
+            \t"strings"
+            )
+
+            func getInputPath() string {{
+            \tif len(os.Args) > 1 {{
+            \t\treturn os.Args[1]
+            \t}}
+            \tif _, err := os.Stat("input.txt"); err == nil {{
+            \t\treturn "input.txt"
+            \t}}
+            \treturn filepath.Join("..", "input.txt")
+            }}
+
+            func parseInput(path string) ([]string, error) {{
+            \traw, err := os.ReadFile(path)
+            \tif err != nil {{
+            \t\treturn nil, err
+            \t}}
+            \ttrimmed := strings.TrimRight(string(raw), "\\r\\n")
+            \tif trimmed == "" {{
+            \t\treturn nil, nil
+            \t}}
+            \treturn strings.Split(trimmed, "\\n"), nil
+            }}
+
+            func solve(lines []string) any {{
+            \t// TODO: implement part {part}
+            \treturn nil
+            }}
+
+            func main() {{
+            \tpath := getInputPath()
+            \tlines, err := parseInput(path)
+            \tif err != nil {{
+            \t\tfmt.Fprintf(os.Stderr, "error reading %s: %v\\n", path, err)
+            \t\tos.Exit(1)
+            \t}}
+            \tresult := solve(lines)
+            \tfmt.Printf("Part {part} (%s): %v\\n", filepath.Base(path), result)
+            }}
+            """
+        )
+
+    raise AocError(f"Unsupported language: {lang}")
+
+
+def render_go_mod(target: ProblemTarget) -> str:
+    return f"module aoc/{target.year}/p{target.day}\n\ngo 1.21\n"
+
+
+def scaffold_language(
+    pdir: Path,
+    target: ProblemTarget,
+    lang: str,
+    *,
+    force_code: bool,
+) -> list[tuple[str, str]]:
+    norm = normalize_language(lang)
+    statuses: list[tuple[str, str]] = []
+
+    if norm == "python":
+        for part_num in (1, 2):
+            fname = f"p{part_num}.py"
+            code_file = pdir / fname
+            if not code_file.exists() or force_code:
+                existed = code_file.exists()
+                code_file.write_text(render_solution_template(part_num, "python"), encoding="utf-8")
+                statuses.append((fname, "overwritten" if existed else "created"))
+            else:
+                statuses.append((fname, "kept existing"))
+        return statuses
+
+    if norm == "java":
+        for part_num in (1, 2):
+            fname = f"P{part_num}.java"
+            code_file = pdir / fname
+            if not code_file.exists() or force_code:
+                existed = code_file.exists()
+                code_file.write_text(render_solution_template(part_num, "java"), encoding="utf-8")
+                statuses.append((fname, "overwritten" if existed else "created"))
+            else:
+                statuses.append((fname, "kept existing"))
+        return statuses
+
+    if norm == "go":
+        go_mod = pdir / "go.mod"
+        if not go_mod.exists():
+            go_mod.write_text(render_go_mod(target), encoding="utf-8")
+            statuses.append(("go.mod", "created"))
+        else:
+            statuses.append(("go.mod", "kept existing"))
+        for part_num in (1, 2):
+            rel = f"p{part_num}/main.go"
+            code_file = pdir / rel
+            code_file.parent.mkdir(parents=True, exist_ok=True)
+            if not code_file.exists() or force_code:
+                existed = code_file.exists()
+                code_file.write_text(render_solution_template(part_num, "go"), encoding="utf-8")
+                statuses.append((rel, "overwritten" if existed else "created"))
+            else:
+                statuses.append((rel, "kept existing"))
+        return statuses
+
+    raise AocError(f"Unsupported language: {lang}")
+
+
+def build_run_command(entry: SolutionEntry, pdir: Path, input_path: Path) -> list[str]:
+    if entry.lang == "python":
+        return [sys.executable, str(entry.path), str(input_path)]
+    if entry.lang == "java":
+        if shutil.which("java") is None:
+            raise AocError(
+                "Java ('java') not found on PATH. Install a JDK (11+) to run Java solutions."
+            )
+        rel_path = entry.path.relative_to(pdir)
+        return ["java", str(rel_path), str(input_path)]
+    if entry.lang == "go":
+        if shutil.which("go") is None:
+            raise AocError("Go ('go') not found on PATH. Install Go to run Go solutions.")
+        if entry.path.parent != pdir:
+            return ["go", "run", f"./{entry.path.parent.name}", str(input_path)]
+        return ["go", "run", entry.path.name, str(input_path)]
+    raise AocError(f"Unsupported language: {entry.lang}")
+
+
+def fetch_url(url: str, session: str | None = None) -> str:
+    headers = {"User-Agent": USER_AGENT}
+    if session:
+        headers["Cookie"] = f"session={session}"
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            charset = resp.headers.get_content_charset() or "utf-8"
+            return resp.read().decode(charset, errors="replace")
+    except urllib.error.HTTPError as exc:
+        if url.endswith("/input") and exc.code in (400, 401, 500):
+            raise AocError(
+                f"HTTP {exc.code} fetching {url}: session cookie is missing or expired. "
+                "Run 'aoc auth' with a fresh session cookie."
+            ) from exc
+        if exc.code == 404:
+            raise AocError(
+                f"HTTP 404 for {url}: puzzle is not unlocked yet or year/day is invalid."
+            ) from exc
+        raise AocError(f"HTTP {exc.code} fetching {url}: {exc.reason}") from exc
+    except urllib.error.URLError as exc:
+        raise AocError(f"Network error fetching {url}: {exc.reason}") from exc
+
+
+def extract_logged_in_user(body: str) -> str | None:
+    match = re.search(r'<div\s+class="user"[^>]*>(.*?)</div>', body, re.DOTALL)
+    if not match:
+        return None
+    text = re.sub(r"<[^>]+>", "", match.group(1))
+    cleaned = re.sub(r"\s+", " ", html_lib.unescape(text)).strip()
+    return cleaned or None
+
+
+def verify_session(token: str) -> str:
+    try:
+        body = fetch_url("https://adventofcode.com/settings", session=token)
+    except AocError as exc:
+        if str(exc).startswith("Network error "):
+            raise AocError(f"{exc} (pass --no-verify to save offline)") from exc
+        raise
+    user = extract_logged_in_user(body)
+    if user is None:
+        raise AocError(
+            "Session cookie is invalid or expired (not logged in to adventofcode.com)."
+        )
+    return user
+
+
+def cmd_auth(
+    args: argparse.Namespace,
+    *,
+    repo_root: Path = REPO_ROOT,
+    session_file: Path = SESSION_FILE,
+) -> int:
+    if args.check:
+        token, source = load_session(repo_root=repo_root, session_file=session_file)
+        if not token or not source:
+            raise AocError("No session configured. Run 'aoc auth' or set AOC_SESSION.")
+        user = verify_session(token)
+        print(f"Logged in as {user} (source: {source}).")
+        return 0
+
+    if args.status:
+        token, source = load_session(repo_root=repo_root, session_file=session_file)
+        if token and source:
+            print(f"Session configured (source: {source}, length: {len(token)} chars).")
+        else:
+            print("No session configured. Run 'aoc auth' or set AOC_SESSION.")
+        return 0
+
+    if args.stdin:
+        raw = sys.stdin.read()
+    elif args.token is not None:
+        raw = args.token
+    else:
+        raw = getpass.getpass("AoC session cookie: ")
+
+    token = clean_session_token(raw)
+    if not token:
+        raise AocError("Empty session token.")
+
+    user = None if args.no_verify else verify_session(token)
+
+    session_file.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(session_file.parent, 0o700)
+    session_file.write_text(token + "\n", encoding="utf-8")
+    os.chmod(session_file, 0o600)
+
+    if user is not None:
+        print(f"Logged in as {user}. Saved session token to {session_file} (mode 0600).")
+    else:
+        print(f"Saved session token to {session_file} (mode 0600).")
+    return 0
+
+
+def _pick_example_interactively(
+    blocks: list[CodeBlock],
+    target: ProblemTarget,
+    *,
+    no_fzf: bool,
+) -> CodeBlock | None:
+    if not blocks:
+        raise AocError(f"No <pre><code> blocks found in {target.label()}.")
+    items = []
+    for block in blocks:
+        ctx = textwrap.shorten(block.context or "(no context)", width=55, placeholder="...")
+        label = f"[{block.index}] Part {block.article_index + 1} — {ctx}"
+        items.append(PickItem(block, label, block.text))
+    chosen = choose_item(
+        items,
+        header=f"Select example input for {target.label()}",
+        no_fzf=no_fzf,
+    )
+    return chosen.value if chosen else None
+
+
+def cmd_pull(
+    args: argparse.Namespace,
+    *,
+    repo_root: Path = REPO_ROOT,
+    cwd: Path | None = None,
+    session_file: Path = SESSION_FILE,
+    now_est: datetime | None = None,
+) -> int:
+    work_cwd = cwd or Path.cwd()
+    no_fzf = getattr(args, "no_fzf", False)
+    pos = normalize_target_args(args.target, args.year, args.day)
+
+    if not pos and is_interactive():
+        cwd_year, cwd_day = infer_from_cwd(repo_root, work_cwd)
+        if cwd_year is not None and cwd_day is not None:
+            target = validate_target(cwd_year, cwd_day)
+        else:
+            now = now_est or datetime.now(EST_TZ)
+            if now.month == 12 and 1 <= now.day <= 25:
+                target = validate_target(now.year, now.day)
+            else:
+                picked = pick_year_and_day(repo_root, no_fzf=no_fzf, now_est=now)
+                if picked is None:
+                    print("Cancelled.")
+                    return 0
+                target = picked
+    else:
+        target = resolve_target(repo_root, work_cwd, pos, mode="pull", now_est=now_est)
+
+    requested_lang = normalize_language(args.lang) if args.lang else None
+    pdir = target.problem_dir(repo_root)
+    existing_entries = discover_solutions(pdir) if pdir.is_dir() else []
+
+    chosen_lang: str | None = requested_lang
+    if chosen_lang is None:
+        if existing_entries and not args.force_code:
+            chosen_lang = None  # Keep existing code files untouched
+        elif existing_entries and args.force_code:
+            existing_langs = sorted({e.lang for e in existing_entries})
+            if len(existing_langs) == 1 and not is_interactive():
+                chosen_lang = existing_langs[0]
+            elif is_interactive():
+                chosen_lang = pick_language(no_fzf=no_fzf)
+                if chosen_lang is None:
+                    print("Cancelled.")
+                    return 0
+            else:
+                chosen_lang = "python"
+        elif is_interactive() and not args.list_examples:
+            chosen_lang = pick_language(no_fzf=no_fzf)
+            if chosen_lang is None:
+                print("Cancelled.")
+                return 0
+        else:
+            chosen_lang = "python"
+
+    session, _ = load_session(repo_root=repo_root, session_file=session_file)
+    page_url = f"https://adventofcode.com/{target.year}/day/{target.day}"
+    html_body = fetch_url(page_url, session=session)
+    problem_text, blocks = parse_problem_html(html_body)
+
+    if args.list_examples:
+        if not blocks:
+            print(f"No <pre><code> blocks found in {target.label()}.")
+            return 0
+        print(f"Code blocks in {target.label()} ({len(blocks)} total):")
+        for block in blocks:
+            preview = textwrap.shorten(block.context or "(no context)", width=78, placeholder="...")
+            print(f"\n[{block.index}] Part {block.article_index + 1} — {preview}")
+            print("-" * 40)
+            print(block.text, end="")
+        return 0
+
+    picked_example_block: CodeBlock | None = None
+    if getattr(args, "pick_example", False):
+        picked_example_block = _pick_example_interactively(blocks, target, no_fzf=no_fzf)
+
+    pdir.mkdir(parents=True, exist_ok=True)
+    statuses: list[tuple[str, str]] = []
+
+    problem_file = pdir / "problem.txt"
+    existed = problem_file.exists()
+    problem_file.write_text(problem_text, encoding="utf-8")
+    statuses.append(("problem.txt", "updated" if existed else "created"))
+
+    example_file = pdir / "example-input.txt"
+    if picked_example_block is not None:
+        ex_existed = example_file.exists()
+        example_file.write_text(picked_example_block.text, encoding="utf-8")
+        action = "updated" if ex_existed else "created"
+        statuses.append(("example-input.txt", f"{action} (block {picked_example_block.index}/{len(blocks)})"))
+    elif not example_file.exists() or args.force or args.example_index is not None:
+        chosen = pick_example_block(blocks, explicit_index=args.example_index)
+        if chosen is None:
+            if not example_file.exists():
+                example_file.write_text("", encoding="utf-8")
+                statuses.append(("example-input.txt", "created (empty; no code blocks found)"))
+            else:
+                statuses.append(("example-input.txt", "kept existing (no code blocks found)"))
+        else:
+            ex_existed = example_file.exists()
+            example_file.write_text(chosen.text, encoding="utf-8")
+            note = f"block {chosen.index}/{len(blocks)}"
+            if len(blocks) > 1 and args.example_index is None:
+                note += " — use --list-examples / --example-index N / --pick-example"
+            action = "updated" if ex_existed else "created"
+            statuses.append(("example-input.txt", f"{action} ({note})"))
+    else:
+        statuses.append(("example-input.txt", "kept existing"))
+
+    if chosen_lang is not None:
+        statuses.extend(scaffold_language(pdir, target, chosen_lang, force_code=args.force_code))
+    else:
+        for entry in existing_entries:
+            statuses.append((entry.display_name, "kept existing"))
+
+    input_file = pdir / "input.txt"
+    if args.no_input:
+        statuses.append(("input.txt", "skipped (--no-input)"))
+    elif input_file.exists() and not args.force:
+        statuses.append(("input.txt", "kept existing"))
+    elif not session:
+        statuses.append(("input.txt", "skipped (no session configured)"))
+        print(
+            f"Warning: skipped input.txt (no session configured). "
+            f"Run 'aoc auth' then re-run 'aoc pull {target.year} {target.day}'.",
+            file=sys.stderr,
+        )
+    else:
+        input_url = f"{page_url}/input"
+        puzzle_input = fetch_url(input_url, session=session)
+        inp_existed = input_file.exists()
+        input_file.write_text(puzzle_input, encoding="utf-8")
+        statuses.append(("input.txt", "updated" if inp_existed else "created"))
+
+    print(f"{style('Pulled', '1;32')} {style(target.label(), '1;36')} -> {pdir}")
+    for name, status in statuses:
+        print(f"  {name:<18} {status}")
+    return 0
+
+
+def format_duration(seconds: float) -> str:
+    if seconds < 1.0:
+        return f"{seconds * 1000:.2f} ms"
+    return f"{seconds:.3f} s"
+
+
+def resolve_input_paths(
+    args: argparse.Namespace,
+    target: ProblemTarget,
+    pdir: Path,
+    cwd: Path,
+) -> list[Path]:
+    selected_flags = sum(
+        1 for flag in (args.example, args.both, args.input is not None) if flag
+    )
+    if selected_flags > 1:
+        raise AocError("Choose at most one of --example (-e), --both (-b), or --input (-i).")
+
+    if args.input is not None:
+        raw_path = Path(args.input)
+        if raw_path.is_absolute():
+            candidates = [raw_path]
+        else:
+            candidates = [cwd / raw_path, pdir / raw_path]
+        for cand in candidates:
+            if cand.is_file():
+                return [cand.resolve()]
+        searched = " or ".join(str(c) for c in candidates)
+        raise AocError(f"Input file not found: {searched}")
+
+    if args.both:
+        paths = [pdir / "example-input.txt", pdir / "input.txt"]
+    elif args.example:
+        paths = [pdir / "example-input.txt"]
+    else:
+        paths = [pdir / "input.txt"]
+
+    for path in paths:
+        if not path.is_file():
+            if path.name == "input.txt":
+                raise AocError(
+                    f"Missing {path}. Run 'aoc pull {target.year} {target.day}' "
+                    f"(or pass -e for example input)."
+                )
+            raise AocError(
+                f"Missing {path}. Run 'aoc pull {target.year} {target.day}' first."
+            )
+    return paths
+
+
+def resolve_solutions(
+    args: argparse.Namespace,
+    pdir: Path,
+) -> list[SolutionEntry]:
+    lang_filter = normalize_language(args.lang) if args.lang else None
+    all_entries = discover_solutions(pdir, lang=lang_filter)
+    if not all_entries:
+        if lang_filter:
+            raise AocError(f"No {lang_filter} solutions found in {pdir}.")
+        raise AocError(f"No Python, Java, or Go solutions found in {pdir}.")
+
+    if args.part is not None:
+        if (args.part == 1 and args.part2) or (args.part == 2 and args.part1):
+            raise AocError("Conflicting part flags: -p/--part disagrees with -1/-2.")
+        parts = [args.part]
+    else:
+        parts = []
+        if args.part1:
+            parts.append(1)
+        if args.part2:
+            parts.append(2)
+
+    if parts:
+        selected = [e for e in all_entries if e.part in parts]
+        missing_parts = [p for p in parts if not any(e.part == p for e in selected)]
+        if missing_parts:
+            missing_str = ", ".join(str(p) for p in missing_parts)
+            raise AocError(f"Part {missing_str} solution not found in {pdir}.")
+        return selected
+
+    return all_entries
+
+
+def resolve_scripts(args: argparse.Namespace, pdir: Path) -> list[Path]:
+    """Backwards-compatible helper returning resolved solution paths."""
+    return [entry.path for entry in resolve_solutions(args, pdir)]
+
+
+def cmd_run(
+    args: argparse.Namespace,
+    *,
+    repo_root: Path = REPO_ROOT,
+    cwd: Path | None = None,
+) -> int:
+    work_cwd = cwd or Path.cwd()
+    no_fzf = getattr(args, "no_fzf", False)
+    pick_mode = getattr(args, "pick", False)
+    pos = normalize_target_args(args.target, args.year, args.day)
+
+    if pick_mode and not pos:
+        cwd_year, cwd_day = infer_from_cwd(repo_root, work_cwd)
+        if cwd_year is not None and cwd_day is not None:
+            target = validate_target(cwd_year, cwd_day)
+        else:
+            picked = pick_problem(repo_root, header="Select puzzle to run", no_fzf=no_fzf)
+            if picked is None:
+                print("Cancelled.")
+                return 0
+            target = picked
+    else:
+        target = resolve_target(repo_root, work_cwd, pos, mode="run")
+
+    pdir = target.problem_dir(repo_root)
+    if not pdir.is_dir():
+        raise AocError(
+            f"Problem directory not found: {pdir}. Run 'aoc pull {target.year} {target.day}' first."
+        )
+
+    entries = resolve_solutions(args, pdir)
+    if pick_mode and not args.part1 and not args.part2 and args.part is None and len(entries) > 1:
+        picked_entries = pick_solution_choice(entries, no_fzf=no_fzf)
+        if picked_entries is None:
+            print("Cancelled.")
+            return 0
+        entries = picked_entries
+
+    if pick_mode and not args.example and not args.both and args.input is None:
+        input_sel = pick_input_choice(pdir, no_fzf=no_fzf)
+        if input_sel is None:
+            print("Cancelled.")
+            return 0
+        kind, chosen_path = input_sel
+        if kind == "both":
+            input_paths = [pdir / "example-input.txt", pdir / "input.txt"]
+        else:
+            assert chosen_path is not None
+            input_paths = [chosen_path]
+    else:
+        input_paths = resolve_input_paths(args, target, pdir, work_cwd)
+
+    overall_rc = 0
+    for entry in entries:
+        for input_path in input_paths:
+            cmd = build_run_command(entry, pdir, input_path)
+            banner = f"=== {target.label()} :: {entry.display_name} [{input_path.name}] ==="
+            print(style(banner, "1;36"))
+            sys.stdout.flush()
+            env = {**os.environ, "AOC_INPUT": str(input_path)}
+            start = time.perf_counter()
+            proc = subprocess.run(cmd, cwd=pdir, env=env, check=False)
+            elapsed = format_duration(time.perf_counter() - start)
+            if proc.returncode == 0:
+                print(style(f"({elapsed})", "2"))
+            else:
+                print(f"({elapsed}, exit={proc.returncode})", file=sys.stderr)
+                overall_rc = proc.returncode
+    return overall_rc
+
+
+def cmd_problem(
+    args: argparse.Namespace,
+    *,
+    repo_root: Path = REPO_ROOT,
+    cwd: Path | None = None,
+) -> int:
+    work_cwd = cwd or Path.cwd()
+    no_fzf = getattr(args, "no_fzf", False)
+    pick_mode = getattr(args, "pick", False)
+    pos = normalize_target_args(args.target, args.year, args.day)
+
+    if pick_mode and not pos:
+        picked = pick_problem(repo_root, header="Select problem to read", no_fzf=no_fzf)
+        if picked is None:
+            print("Cancelled.")
+            return 0
+        target = picked
+    else:
+        target = resolve_target(repo_root, work_cwd, pos, mode="problem")
+
+    pdir = target.problem_dir(repo_root)
+    problem_file = pdir / "problem.txt"
+    if not problem_file.is_file():
+        raise AocError(
+            f"{problem_file} not found. Run 'aoc pull {target.year} {target.day}' first."
+        )
+    sys.stdout.write(problem_file.read_text(encoding="utf-8"))
+    return 0
+
+
+def _part_pair_for_language(pdir: Path, lang: str) -> tuple[Path, Path]:
+    if lang == "python":
+        return pdir / "p1.py", pdir / "p2.py"
+    if lang == "java":
+        return pdir / "P1.java", pdir / "P2.java"
+    if lang == "go":
+        if (pdir / "p1" / "main.go").is_file() or not (pdir / "p1.go").is_file():
+            return pdir / "p1" / "main.go", pdir / "p2" / "main.go"
+        return pdir / "p1.go", pdir / "p2.go"
+    raise AocError(f"Unsupported language: {lang}")
+
+
+def cmd_copy_p1(
+    args: argparse.Namespace,
+    *,
+    repo_root: Path = REPO_ROOT,
+    cwd: Path | None = None,
+) -> int:
+    work_cwd = cwd or Path.cwd()
+    no_fzf = getattr(args, "no_fzf", False)
+    pick_mode = getattr(args, "pick", False)
+    pos = normalize_target_args(args.target, args.year, args.day)
+
+    if pick_mode and not pos:
+        picked = pick_problem(repo_root, header="Select puzzle for copy-p1", no_fzf=no_fzf)
+        if picked is None:
+            print("Cancelled.")
+            return 0
+        target = picked
+    else:
+        target = resolve_target(repo_root, work_cwd, pos, mode="copy-p1")
+
+    pdir = target.problem_dir(repo_root)
+
+    if args.lang:
+        lang = normalize_language(args.lang)
+    else:
+        p1_entries = [e for e in discover_solutions(pdir) if e.part == 1]
+        if not p1_entries:
+            raise AocError(f"No Part 1 solution found in {pdir}.")
+        if len(p1_entries) == 1:
+            lang = p1_entries[0].lang
+        elif is_interactive():
+            items = [
+                PickItem(e.lang, f"{e.display_name} [{e.lang}]", read_preview_lines(e.path, 35))
+                for e in p1_entries
+            ]
+            chosen = choose_item(items, header="Select Part 1 language to copy", no_fzf=no_fzf)
+            if chosen is None:
+                print("Cancelled.")
+                return 0
+            lang = chosen.value
+        else:
+            langs = ", ".join(e.lang for e in p1_entries)
+            raise AocError(
+                f"Multiple languages found in {pdir} ({langs}). Pass -l/--lang."
+            )
+
+    p1_file, p2_file = _part_pair_for_language(pdir, lang)
+    if not p1_file.is_file():
+        raise AocError(f"{p1_file} not found.")
+
+    if p2_file.exists() and not args.force:
+        if p2_file.read_text(encoding="utf-8") != render_solution_template(2, lang):
+            raise AocError(
+                f"{p2_file} has already been modified. Pass --force to overwrite it."
+            )
+
+    content = p1_file.read_text(encoding="utf-8")
+    if lang == "java":
+        content = re.sub(r"\bP1\b", "P2", content)
+
+    p2_file.parent.mkdir(parents=True, exist_ok=True)
+    p2_file.write_text(content, encoding="utf-8")
+    print(f"Copied {p1_file} -> {p2_file}")
+    return 0
+
+
+def collect_language_files(
+    pdir: Path,
+    target: ProblemTarget,
+    lang: str,
+) -> tuple[list[Path], list[Path], list[Path]]:
+    """Return (code_files, modified_files, cleanup_paths) for one language in pdir."""
+    norm = normalize_language(lang)
+    code_files: list[Path] = []
+    modified_files: list[Path] = []
+    cleanup_paths: list[Path] = []
+
+    if norm == "python":
+        for part in (1, 2):
+            cand = pdir / f"p{part}.py"
+            if cand.is_file():
+                code_files.append(cand)
+                if cand.read_text(encoding="utf-8") != render_solution_template(part, "python"):
+                    modified_files.append(cand)
+        legacy = pdir / "solution.py"
+        if legacy.is_file():
+            code_files.append(legacy)
+            modified_files.append(legacy)
+        pycache = pdir / "__pycache__"
+        if pycache.is_dir():
+            cleanup_paths.append(pycache)
+        return code_files, modified_files, cleanup_paths
+
+    if norm == "java":
+        for part in (1, 2):
+            cand = pdir / f"P{part}.java"
+            if cand.is_file():
+                code_files.append(cand)
+                if cand.read_text(encoding="utf-8") != render_solution_template(part, "java"):
+                    modified_files.append(cand)
+        legacy = pdir / "Solution.java"
+        if legacy.is_file():
+            code_files.append(legacy)
+            modified_files.append(legacy)
+        for cls_file in sorted(pdir.glob("*.class")):
+            if cls_file.is_file():
+                cleanup_paths.append(cls_file)
+        return code_files, modified_files, cleanup_paths
+
+    if norm == "go":
+        for part in (1, 2):
+            part_dir = pdir / f"p{part}"
+            mod_main = part_dir / "main.go"
+            if mod_main.is_file():
+                code_files.append(mod_main)
+                if mod_main.read_text(encoding="utf-8") != render_solution_template(part, "go"):
+                    modified_files.append(mod_main)
+            if part_dir.is_dir():
+                for extra in sorted(part_dir.rglob("*")):
+                    if extra.is_file() and extra != mod_main:
+                        code_files.append(extra)
+                        modified_files.append(extra)
+                cleanup_paths.append(part_dir)
+            flat_go = pdir / f"p{part}.go"
+            if flat_go.is_file():
+                code_files.append(flat_go)
+                modified_files.append(flat_go)
+        go_mod = pdir / "go.mod"
+        if go_mod.is_file():
+            code_files.append(go_mod)
+            if go_mod.read_text(encoding="utf-8") != render_go_mod(target):
+                modified_files.append(go_mod)
+        for extra_name in ("go.sum", "solution.go"):
+            extra = pdir / extra_name
+            if extra.is_file():
+                code_files.append(extra)
+                modified_files.append(extra)
+        return code_files, modified_files, cleanup_paths
+
+    raise AocError(f"Unsupported language: {lang}")
+
+
+def remove_language_files(pdir: Path, target: ProblemTarget, lang: str) -> list[str]:
+    """Delete files for a language in pdir and return relative labels of removed items."""
+    code_files, _, cleanup_paths = collect_language_files(pdir, target, lang)
+    removed: list[str] = []
+
+    for path in code_files:
+        if path.is_file():
+            path.unlink()
+            removed.append(str(path.relative_to(pdir)))
+
+    for cpath in cleanup_paths:
+        if cpath.name == "__pycache__" and cpath.is_dir():
+            shutil.rmtree(cpath)
+            removed.append(f"{cpath.relative_to(pdir)}/")
+        elif cpath.is_file():
+            cpath.unlink()
+            removed.append(str(cpath.relative_to(pdir)))
+        elif cpath.is_dir():
+            for root_dir, _, _ in os.walk(cpath, topdown=False):
+                dpath = Path(root_dir)
+                if not any(dpath.iterdir()):
+                    dpath.rmdir()
+                    if dpath == cpath:
+                        removed.append(f"{cpath.relative_to(pdir)}/")
+
+    return removed
+
+
+def parse_lang_positional(
+    raw_args: list[str],
+    lang_opt: str | None,
+) -> tuple[list[int], str | None]:
+    """Parse flexible positional args containing [year] [day] and/or language."""
+    target_ints: list[int] = []
+    pos_lang: str | None = None
+
+    for token in raw_args:
+        if token.isdigit():
+            target_ints.append(int(token))
+        elif token.lower() in LANGUAGE_ALIASES:
+            norm = LANGUAGE_ALIASES[token.lower()]
+            if pos_lang is not None:
+                raise AocError(f"Multiple languages specified: '{pos_lang}' and '{norm}'.")
+            pos_lang = norm
+        else:
+            raise AocError(
+                f"Unsupported argument '{token}' — expected a year/day number or language (python, java, go)."
+            )
+
+    if lang_opt is not None:
+        opt_norm = normalize_language(lang_opt)
+        if pos_lang is not None and pos_lang != opt_norm:
+            raise AocError(f"Conflicting languages specified: '{pos_lang}' and '{opt_norm}'.")
+        return target_ints, opt_norm
+
+    return target_ints, pos_lang
+
+
+def cmd_lang(
+    args: argparse.Namespace,
+    *,
+    repo_root: Path = REPO_ROOT,
+    cwd: Path | None = None,
+) -> int:
+    work_cwd = cwd or Path.cwd()
+    no_fzf = getattr(args, "no_fzf", False)
+    pick_mode = getattr(args, "pick", False)
+
+    if args.keep and args.force:
+        raise AocError("Do not combine --keep and --force.")
+
+    raw_pos, explicit_lang = parse_lang_positional(args.args, args.lang)
+    pos = normalize_target_args(raw_pos, args.year, args.day)
+
+    if pick_mode and not pos:
+        picked = pick_problem(repo_root, header="Select puzzle to change language", no_fzf=no_fzf)
+        if picked is None:
+            print("Cancelled.")
+            return 0
+        target = picked
+    else:
+        target = resolve_target(repo_root, work_cwd, pos, mode="lang")
+
+    pdir = target.problem_dir(repo_root)
+    if not pdir.is_dir():
+        raise AocError(
+            f"Problem directory not found: {pdir}. Run 'aoc pull {target.year} {target.day}' first."
+        )
+
+    existing_by_lang: dict[str, tuple[list[Path], list[Path], list[Path]]] = {}
+    for candidate_lang in SUPPORTED_LANGUAGES:
+        cfiles, mfiles, cleanups = collect_language_files(pdir, target, candidate_lang)
+        if cfiles:
+            existing_by_lang[candidate_lang] = (cfiles, mfiles, cleanups)
+    existing_langs = list(existing_by_lang.keys())
+
+    if explicit_lang is not None:
+        new_lang = normalize_language(explicit_lang)
+    elif is_interactive():
+        cur_str = ", ".join(existing_langs) or "none"
+        picked_lang = pick_language(
+            no_fzf=no_fzf,
+            header=f"Select language for {target.label()} (current: {cur_str})",
+        )
+        if picked_lang is None:
+            print("Cancelled.")
+            return 0
+        new_lang = picked_lang
+    else:
+        raise AocError("Specify a language (python, java, or go), e.g.: aoc lang go")
+
+    other_langs = [lang_name for lang_name in existing_langs if lang_name != new_lang]
+    remove_old = False
+
+    if other_langs and not args.keep:
+        modified_files = [p for lang_name in other_langs for p in existing_by_lang[lang_name][1]]
+        if not modified_files or args.force:
+            remove_old = True
+        elif is_interactive():
+            print(f"Modified files in {target.label()} ({', '.join(other_langs)}):")
+            for mf in modified_files:
+                print(f"  - {mf.relative_to(pdir)}")
+            while True:
+                try:
+                    ans = input(
+                        f"Delete old files and switch to {new_lang} [d], keep both [k], or cancel [c]? [c]: "
+                    ).strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                    print("Cancelled.")
+                    return 0
+                if ans in ("", "c", "cancel", "q", "quit"):
+                    print("Cancelled.")
+                    return 0
+                if ans in ("d", "delete"):
+                    remove_old = True
+                    break
+                if ans in ("k", "keep"):
+                    remove_old = False
+                    break
+                print("Please enter 'd' (delete & switch), 'k' (keep both), or 'c' (cancel).")
+        else:
+            mod_names = ", ".join(str(p.relative_to(pdir)) for p in modified_files)
+            raise AocError(
+                f"Refusing to delete modified file(s) in {target.label()}: {mod_names}. "
+                "Pass --force to delete and switch, or --keep to keep both languages."
+            )
+
+    removed_items: list[str] = []
+    if remove_old:
+        for old_lang in other_langs:
+            removed_items.extend(remove_language_files(pdir, target, old_lang))
+
+    statuses = scaffold_language(pdir, target, new_lang, force_code=False)
+    action_label = "Switched" if removed_items else "Configured"
+    print(f"{style(action_label, '1;32')} {style(target.label(), '1;36')} -> {new_lang} ({pdir})")
+    for name in removed_items:
+        print(f"  {name:<18} removed")
+    for name, status in statuses:
+        print(f"  {name:<18} {status}")
+    return 0
+
+
+def cmd_menu(
+    args: argparse.Namespace,
+    *,
+    repo_root: Path = REPO_ROOT,
+    cwd: Path | None = None,
+) -> int:
+    work_cwd = cwd or Path.cwd()
+    no_fzf = getattr(args, "no_fzf", False)
+    cwd_year, cwd_day = infer_from_cwd(repo_root, work_cwd)
+    parser = build_parser()
+
+    if cwd_year is not None and cwd_day is not None:
+        target = validate_target(cwd_year, cwd_day)
+        pdir = target.problem_dir(repo_root)
+        items = [
+            PickItem(
+                ["run", str(target.year), str(target.day), "--pick"],
+                f"run (pick part & input)   [{target.label()}]",
+                "Interactively pick which part/language and input file to run.",
+            ),
+            PickItem(
+                ["run", str(target.year), str(target.day), "-1", "-e"],
+                f"run part 1 [example]      [{target.label()}]",
+                read_preview_lines(pdir / "example-input.txt", 30),
+            ),
+            PickItem(
+                ["run", str(target.year), str(target.day), "-1"],
+                f"run part 1 [input]        [{target.label()}]",
+                read_preview_lines(pdir / "input.txt", 30),
+            ),
+            PickItem(
+                ["run", str(target.year), str(target.day), "-2", "-e"],
+                f"run part 2 [example]      [{target.label()}]",
+                read_preview_lines(pdir / "example-input.txt", 30),
+            ),
+            PickItem(
+                ["run", str(target.year), str(target.day), "-2"],
+                f"run part 2 [input]        [{target.label()}]",
+                read_preview_lines(pdir / "input.txt", 30),
+            ),
+            PickItem(
+                ["problem", str(target.year), str(target.day)],
+                f"problem                   [{target.label()}]",
+                read_preview_lines(pdir / "problem.txt", 35),
+            ),
+            PickItem(
+                ["pull", str(target.year), str(target.day)],
+                f"pull (refresh / add lang) [{target.label()}]",
+                "Refresh problem.txt (e.g. fetch Part 2) or scaffold another language.",
+            ),
+            PickItem(
+                ["lang", str(target.year), str(target.day)],
+                f"lang (switch/add lang)    [{target.label()}]",
+                "Switch solution language (deletes untouched files or prompts) or keep both.",
+            ),
+            PickItem(
+                ["copy-p1", str(target.year), str(target.day)],
+                f"copy-p1                   [{target.label()}]",
+                "Copy Part 1 solution into Part 2.",
+            ),
+            PickItem(
+                ["run", "--pick"],
+                "run another puzzle...",
+                "Browse all puzzle directories in the repository.",
+            ),
+            PickItem(
+                ["auth", "--check"],
+                "auth --check",
+                "Verify your active Advent of Code session cookie.",
+            ),
+        ]
+        header = f"Advent of Code ({target.label()})"
+    else:
+        items = [
+            PickItem(
+                ["run", "--pick"],
+                "run       (pick puzzle, part, input)",
+                "Browse existing puzzle directories and run with example or real input.",
+            ),
+            PickItem(
+                ["pull"],
+                "pull      (pick year, day, language)",
+                "Fetch problem text, example & personal inputs, and scaffold Python, Java, or Go.",
+            ),
+            PickItem(
+                ["lang", "--pick"],
+                "lang      (switch/add puzzle language)",
+                "Switch a puzzle to Python, Java, or Go (deletes untouched files or prompts), or keep both.",
+            ),
+            PickItem(
+                ["problem", "--pick"],
+                "problem   (read saved problem.txt)",
+                "Select a puzzle and display its saved problem description.",
+            ),
+            PickItem(
+                ["copy-p1", "--pick"],
+                "copy-p1   (copy Part 1 -> Part 2)",
+                "Copy Part 1 into Part 2 for an existing puzzle.",
+            ),
+            PickItem(
+                ["auth", "--check"],
+                "auth      (check active login)",
+                "Verify who is logged in via AOC_SESSION or ~/.config/aoc/session.",
+            ),
+        ]
+        header = "Advent of Code CLI"
+
+    chosen = choose_item(items, header=header, no_fzf=no_fzf)
+    if chosen is None:
+        return 0
+    sub_argv = (["--no-fzf"] if no_fzf else []) + list(chosen.value)
+    sub_args = parser.parse_args(sub_argv)
+    return sub_args.handler(sub_args)
+
+
+def add_target_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "target",
+        nargs="*",
+        type=int,
+        metavar="YEAR_OR_DAY",
+        help="Optional [year] [day] (auto-detected from cwd when omitted).",
+    )
+    parser.add_argument("-y", "--year", type=int, help="Puzzle year (e.g. 2025).")
+    parser.add_argument("-d", "--day", type=int, help="Puzzle day (1-25).")
+
+
+def add_lang_arg(parser: argparse.ArgumentParser, *, help_text: str) -> None:
+    parser.add_argument(
+        "-l",
+        "--lang",
+        choices=("python", "py", "java", "go"),
+        help=help_text,
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="aoc",
+        description="Advent of Code CLI helper for downloading problems/inputs and running solutions.",
+    )
+    parser.add_argument(
+        "--no-fzf",
+        action="store_true",
+        help="Disable fzf and use numbered terminal prompts when interactive.",
+    )
+    sub = parser.add_subparsers(dest="command", required=False)
+
+    auth_p = sub.add_parser("auth", help="Configure or inspect your AoC session cookie.")
+    auth_p.add_argument("token", nargs="?", help="Session cookie value (prompted if omitted).")
+    auth_p.add_argument("--status", action="store_true", help="Show active session source without printing the token.")
+    auth_p.add_argument("--check", action="store_true", help="Verify active session against adventofcode.com and print logged-in user.")
+    auth_p.add_argument("--stdin", action="store_true", help="Read session cookie from stdin.")
+    auth_p.add_argument("--no-verify", action="store_true", help="Skip verifying token against adventofcode.com.")
+    auth_p.set_defaults(handler=cmd_auth)
+
+    pull_p = sub.add_parser("pull", help="Fetch problem text, example input, personal input, and scaffold templates.")
+    add_target_args(pull_p)
+    add_lang_arg(pull_p, help_text="Template language to scaffold (python, java, or go).")
+    pull_p.add_argument("--force", action="store_true", help="Re-download input.txt and overwrite example-input.txt (keeps code).")
+    pull_p.add_argument("--force-code", action="store_true", help="Overwrite starter template files for the selected language.")
+    pull_p.add_argument("--example-index", type=int, metavar="N", help="Select 1-based code block N as example-input.txt.")
+    pull_p.add_argument("--pick-example", action="store_true", help="Interactively pick example-input.txt from extracted code blocks.")
+    pull_p.add_argument("--list-examples", action="store_true", help="List extracted <pre><code> blocks without writing files.")
+    pull_p.add_argument("--no-input", action="store_true", help="Skip downloading personal input.txt.")
+    pull_p.set_defaults(handler=cmd_pull)
+
+    run_p = sub.add_parser("run", help="Run solution script(s) against selected input.")
+    add_target_args(run_p)
+    add_lang_arg(run_p, help_text="Filter solution language to run (python, java, or go).")
+    run_p.add_argument("-1", "--part1", action="store_true", help="Run Part 1.")
+    run_p.add_argument("-2", "--part2", action="store_true", help="Run Part 2.")
+    run_p.add_argument("-p", "--part", type=int, choices=(1, 2), help="Run specific part (1 or 2).")
+    run_p.add_argument("-e", "--example", action="store_true", help="Run with example-input.txt.")
+    run_p.add_argument("-b", "--both", action="store_true", help="Run with example-input.txt and then input.txt.")
+    run_p.add_argument("-i", "--input", metavar="FILE", help="Run with a custom input file path.")
+    run_p.add_argument("--pick", action="store_true", help="Interactively choose puzzle, part, and input file.")
+    run_p.set_defaults(handler=cmd_run)
+
+    prob_p = sub.add_parser("problem", aliases=["show"], help="Print saved problem.txt for a puzzle.")
+    add_target_args(prob_p)
+    prob_p.add_argument("--pick", action="store_true", help="Interactively pick a puzzle to read.")
+    prob_p.set_defaults(handler=cmd_problem)
+
+    copy_p = sub.add_parser("copy-p1", help="Copy Part 1 solution into Part 2.")
+    add_target_args(copy_p)
+    add_lang_arg(copy_p, help_text="Language to copy (python, java, or go).")
+    copy_p.add_argument("--pick", action="store_true", help="Interactively pick a puzzle.")
+    copy_p.add_argument("--force", action="store_true", help="Overwrite Part 2 even if it was already edited.")
+    copy_p.set_defaults(handler=cmd_copy_p1)
+
+    lang_p = sub.add_parser("lang", aliases=["switch"], help="Switch or add the solution language for a puzzle.")
+    lang_p.add_argument(
+        "args",
+        nargs="*",
+        metavar="ARG",
+        help="Optional language (python|java|go) and/or [year] [day].",
+    )
+    lang_p.add_argument("-y", "--year", type=int, help="Puzzle year (e.g. 2021).")
+    lang_p.add_argument("-d", "--day", type=int, help="Puzzle day (1-25).")
+    add_lang_arg(lang_p, help_text="Target language (python, java, or go).")
+    lang_p.add_argument(
+        "-k",
+        "--keep",
+        action="store_true",
+        help="Keep existing language files and add the new language alongside them.",
+    )
+    lang_p.add_argument(
+        "-f",
+        "--force",
+        action="store_true",
+        help="Delete existing language files without prompting, even if modified.",
+    )
+    lang_p.add_argument("--pick", action="store_true", help="Interactively pick a puzzle.")
+    lang_p.set_defaults(handler=cmd_lang)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.command is None:
+            if is_interactive():
+                return cmd_menu(args)
+            parser.print_help()
+            return 0
+        return args.handler(args)
+    except AocError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
