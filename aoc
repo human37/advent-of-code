@@ -419,6 +419,14 @@ def read_preview_lines(path: Path, max_lines: int = 35) -> str:
     return "\n".join(head)
 
 
+def find_problem_file(pdir: Path) -> Path | None:
+    for name in ("problem.md", "problem.txt"):
+        cand = pdir / name
+        if cand.is_file():
+            return cand
+    return None
+
+
 def pick_problem(
     repo_root: Path,
     *,
@@ -444,10 +452,10 @@ def pick_problem(
 
         file_list = ", ".join(sorted(p.name for p in pdir.iterdir()))
         preview_parts = [f"Directory: {pdir}", f"Files: {file_list or '(none)'}"]
-        prob_file = pdir / "problem.txt"
+        prob_file = find_problem_file(pdir)
         ex_file = pdir / "example-input.txt"
-        if prob_file.is_file():
-            preview_parts.append("\n--- problem.txt ---")
+        if prob_file is not None:
+            preview_parts.append(f"\n--- {prob_file.name} ---")
             preview_parts.append(read_preview_lines(prob_file, max_lines=30))
         elif ex_file.is_file():
             preview_parts.append("\n--- example-input.txt ---")
@@ -516,7 +524,10 @@ def pick_year_and_day(
         if pdir.is_dir():
             langs = sorted({e.lang for e in discover_solutions(pdir)})
             status = f"✓ pulled ({', '.join(langs)})" if langs else "✓ pulled"
-            preview = f"{target.label()}\n\n--- problem.txt ---\n{read_preview_lines(pdir / 'problem.txt', 25)}"
+            prob_file = find_problem_file(pdir)
+            prob_name = prob_file.name if prob_file is not None else "problem.md"
+            prob_preview = read_preview_lines(prob_file, 25) if prob_file is not None else "(no problem file)"
+            preview = f"{target.label()}\n\n--- {prob_name} ---\n{prob_preview}"
         else:
             status = ""
             preview = f"{target.label()}\nNot pulled locally yet."
@@ -628,12 +639,14 @@ class ProblemParser(HTMLParser):
 
         self._in_pre = False
         self._pre_buf: list[str] = []
+        self._pre_styled_buf: list[str] = []
+        self._pre_has_em = False
 
         self._block_tag: str | None = None
         self._inline_buf: list[str] = []
         self._plain_buf: list[str] = []
         self._inline_code_depth = 0
-        self._em_stack: list[bool] = []
+        self._em_stack: list[str] = []
 
         self._outside_p = False
         self._outside_p_buf: list[str] = []
@@ -661,7 +674,7 @@ class ProblemParser(HTMLParser):
             return
 
         if tag == "h2":
-            self._article_chunks.append(("h2", rendered_raw))
+            self._article_chunks.append(("h2", f"## {rendered_raw}"))
             self._last_p_context = plain
             self._context_tail.clear()
         elif tag == "p":
@@ -719,10 +732,14 @@ class ProblemParser(HTMLParser):
             self._flush_block()
             self._in_pre = True
             self._pre_buf.clear()
+            self._pre_styled_buf.clear()
+            self._pre_has_em = False
             return
 
         if self._in_pre:
-            # Never emit markdown formatting inside <pre>; AoC puts <em> highlights here.
+            if tag == "em":
+                self._pre_has_em = True
+                self._pre_styled_buf.append("<b>")
             return
 
         if tag in ("h2", "p", "li"):
@@ -742,10 +759,16 @@ class ProblemParser(HTMLParser):
             if self._inline_code_depth == 1:
                 self._inline_buf.append("`")
         elif tag == "em":
-            should_mark = self._inline_code_depth == 0
-            self._em_stack.append(should_mark)
-            if should_mark:
+            if self._inline_code_depth > 0:
+                if self._inline_buf and self._inline_buf[-1] == "`":
+                    self._inline_buf.pop()
+                    self._inline_buf.extend(["**", "`"])
+                else:
+                    self._inline_buf.extend(["`", "**", "`"])
+                self._em_stack.append("code")
+            else:
                 self._inline_buf.append("**")
+                self._em_stack.append("plain")
         elif tag == "br" and self._block_tag is not None:
             self._inline_buf.append(" ")
             self._plain_buf.append(" ")
@@ -770,10 +793,16 @@ class ProblemParser(HTMLParser):
         if tag == "pre" and self._in_pre:
             self._in_pre = False
             raw = "".join(self._pre_buf)
+            raw_styled = "".join(self._pre_styled_buf)
+            has_em = self._pre_has_em
             self._pre_buf.clear()
+            self._pre_styled_buf.clear()
+            self._pre_has_em = False
             normalized = raw.lstrip("\n").rstrip("\n")
+            normalized_styled = raw_styled.lstrip("\n").rstrip("\n")
             if normalized.strip():
                 block_text = normalized + "\n"
+                styled_text = normalized_styled + "\n"
                 self.code_blocks.append(
                     CodeBlock(
                         index=len(self.code_blocks) + 1,
@@ -782,21 +811,29 @@ class ProblemParser(HTMLParser):
                         context=self._current_context(),
                     )
                 )
-                self._article_chunks.append(("pre", f"```\n{block_text}```"))
+                fence = "aoc" if has_em else ""
+                self._article_chunks.append(("pre", f"```{fence}\n{styled_text}```"))
             return
 
         if self._in_pre:
+            if tag == "em":
+                self._pre_styled_buf.append("</b>")
             return
 
         if tag == "code":
             if self._inline_code_depth > 0:
                 if self._inline_code_depth == 1:
-                    self._inline_buf.append("`")
+                    if self._inline_buf and self._inline_buf[-1] == "`":
+                        self._inline_buf.pop()
+                    else:
+                        self._inline_buf.append("`")
                 self._inline_code_depth -= 1
         elif tag == "em":
             if self._em_stack:
-                marked = self._em_stack.pop()
-                if marked:
+                kind = self._em_stack.pop()
+                if kind == "code":
+                    self._inline_buf.extend(["`", "**", "`"])
+                elif kind == "plain":
                     self._inline_buf.append("**")
         elif tag in ("h2", "p", "li"):
             if tag == "p" and self._block_tag == "li":
@@ -811,6 +848,7 @@ class ProblemParser(HTMLParser):
             return
         if self._in_pre:
             self._pre_buf.append(data)
+            self._pre_styled_buf.append(data)
             return
         if self._block_tag is not None:
             self._inline_buf.append(data)
@@ -826,7 +864,7 @@ def parse_problem_html(html: str) -> tuple[str, list[CodeBlock]]:
         raise AocError("Could not find any puzzle description (<article class='day-desc'>) in HTML.")
 
     sections = list(parser.articles)
-    body = ("\n\n" + "=" * 60 + "\n\n").join(sections)
+    body = "\n\n---\n\n".join(sections)
 
     footer_notes: list[str] = []
     if parser.answers:
@@ -837,7 +875,7 @@ def parse_problem_html(html: str) -> tuple[str, list[CodeBlock]]:
         )
 
     if footer_notes:
-        body = body + "\n\n" + "=" * 60 + "\n\n" + "\n".join(footer_notes)
+        body = body + "\n\n---\n\n" + "\n".join(footer_notes)
 
     return body + "\n", parser.code_blocks
 
@@ -1269,10 +1307,13 @@ def cmd_pull(
     pdir.mkdir(parents=True, exist_ok=True)
     statuses: list[tuple[str, str]] = []
 
-    problem_file = pdir / "problem.txt"
-    existed = problem_file.exists()
+    problem_file = pdir / "problem.md"
+    legacy_problem_file = pdir / "problem.txt"
+    existed = problem_file.exists() or legacy_problem_file.exists()
     problem_file.write_text(problem_text, encoding="utf-8")
-    statuses.append(("problem.txt", "updated" if existed else "created"))
+    if legacy_problem_file.is_file():
+        legacy_problem_file.unlink()
+    statuses.append(("problem.md", "updated" if existed else "created"))
 
     example_file = pdir / "example-input.txt"
     if picked_example_block is not None:
@@ -1489,6 +1530,41 @@ def cmd_run(
     return overall_rc
 
 
+def render_problem_ansi(markdown_text: str) -> str:
+    """Render AoC problem Markdown with ANSI styling for terminal viewing."""
+    out_lines: list[str] = []
+    in_fence = False
+    for line in markdown_text.splitlines():
+        stripped = line.strip()
+        if not in_fence and stripped.startswith("```"):
+            in_fence = True
+            out_lines.append(f"\033[2m{'─' * 60}\033[0m")
+            continue
+        if in_fence:
+            if stripped == "```":
+                in_fence = False
+                out_lines.append(f"\033[2m{'─' * 60}\033[0m")
+                continue
+            rendered = re.sub(r"<b>(.*?)</b>", "\033[1;33m\\1\033[0m", line)
+            out_lines.append(rendered)
+            continue
+
+        if stripped == "---":
+            out_lines.append(f"\033[2m{'─' * 60}\033[0m")
+            continue
+        if line.startswith("## "):
+            out_lines.append(f"\033[1;36m{line[3:]}\033[0m")
+            continue
+
+        rendered = re.sub(r"\*\*`([^`]+)`\*\*", "\033[1;33m\\1\033[0m", line)
+        rendered = re.sub(r"\*\*([^*]+)\*\*", "\033[1m\\1\033[0m", rendered)
+        rendered = re.sub(r"`([^`]+)`", "\033[36m\\1\033[0m", rendered)
+        out_lines.append(rendered)
+
+    suffix = "\n" if markdown_text.endswith("\n") else ""
+    return "\n".join(out_lines) + suffix
+
+
 def cmd_problem(
     args: argparse.Namespace,
     *,
@@ -1510,12 +1586,22 @@ def cmd_problem(
         target = resolve_target(repo_root, work_cwd, pos, mode="problem")
 
     pdir = target.problem_dir(repo_root)
-    problem_file = pdir / "problem.txt"
-    if not problem_file.is_file():
+    problem_file = find_problem_file(pdir)
+    if problem_file is None:
         raise AocError(
-            f"{problem_file} not found. Run 'aoc pull {target.year} {target.day}' first."
+            f"{pdir / 'problem.md'} not found. Run 'aoc pull {target.year} {target.day}' first."
         )
-    sys.stdout.write(problem_file.read_text(encoding="utf-8"))
+    if getattr(args, "open", False):
+        editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or shutil.which("nvim") or "nvim"
+        cmd = shlex.split(editor) + [str(problem_file)]
+        proc = subprocess.run(cmd, check=False)
+        return proc.returncode
+
+    content = problem_file.read_text(encoding="utf-8")
+    if color_enabled() and not getattr(args, "raw", False):
+        sys.stdout.write(render_problem_ansi(content))
+    else:
+        sys.stdout.write(content)
     return 0
 
 
@@ -1879,7 +1965,12 @@ def cmd_menu(
             PickItem(
                 ["problem", str(target.year), str(target.day)],
                 f"problem                   [{target.label()}]",
-                read_preview_lines(pdir / "problem.txt", 35),
+                read_preview_lines(prob_file, 35) if (prob_file := find_problem_file(pdir)) is not None else "(no problem file)",
+            ),
+            PickItem(
+                ["problem", str(target.year), str(target.day), "--open"],
+                f"problem (open in nvim)    [{target.label()}]",
+                "Open the styled problem.md in Neovim.",
             ),
             PickItem(
                 ["pull", str(target.year), str(target.day)],
@@ -1927,7 +2018,7 @@ def cmd_menu(
             ),
             PickItem(
                 ["problem", "--pick"],
-                "problem   (read saved problem.txt)",
+                "problem   (read saved problem.md)",
                 "Select a puzzle and display its saved problem description.",
             ),
             PickItem(
@@ -2015,9 +2106,11 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--pick", action="store_true", help="Interactively choose puzzle, part, and input file.")
     run_p.set_defaults(handler=cmd_run)
 
-    prob_p = sub.add_parser("problem", aliases=["show"], help="Print saved problem.txt for a puzzle.")
+    prob_p = sub.add_parser("problem", aliases=["show"], help="Print or open saved problem.md for a puzzle.")
     add_target_args(prob_p)
     prob_p.add_argument("--pick", action="store_true", help="Interactively pick a puzzle to read.")
+    prob_p.add_argument("-o", "--open", action="store_true", help="Open problem file in Neovim ($VISUAL/$EDITOR/nvim).")
+    prob_p.add_argument("--raw", action="store_true", help="Print raw Markdown without ANSI styling.")
     prob_p.set_defaults(handler=cmd_problem)
 
     copy_p = sub.add_parser("copy-p1", help="Copy Part 1 solution into Part 2.")

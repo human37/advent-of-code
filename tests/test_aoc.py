@@ -74,12 +74,14 @@ class HtmlParsingTests(unittest.TestCase):
             blocks[1].text,
             "    [D]    \n[N] [C]    \n[Z] [M] [P]\n 1   2   3 \n",
         )
-        self.assertNotIn("**3**", blocks[1].text)
+        self.assertIn("## --- Day 4: Sample Puzzle ---", problem_text)
         self.assertIn("**highlighted**", problem_text)
         self.assertIn("<tags> & entities", problem_text)
         self.assertIn("`KEY=VALUE`", problem_text)
         self.assertIn("- Move `top` item from stack **one**.", problem_text)
-        self.assertIn("[Part 2 not unlocked yet", problem_text)
+        self.assertIn("```aoc\n", problem_text)
+        self.assertIn(" 1   2   <b>3</b> \n", problem_text)
+        self.assertIn("---\n\n[Part 2 not unlocked yet", problem_text)
 
     def test_pick_example_block_prefers_for_example_cue(self) -> None:
         _, blocks = aoc.parse_problem_html(PART1_HTML)
@@ -106,9 +108,29 @@ class HtmlParsingTests(unittest.TestCase):
     def test_parse_part2_and_answers(self) -> None:
         problem_text, blocks = aoc.parse_problem_html(PART2_HTML)
         self.assertEqual(len(blocks), 1)
-        self.assertIn("--- Part Two ---", problem_text)
+        self.assertIn("## --- Part Two ---", problem_text)
         self.assertIn("Your puzzle answer was 30.", problem_text)
         self.assertNotIn("[Part 2 not unlocked yet", problem_text)
+
+    def test_em_inside_inline_code_and_pre_ansi_rendering(self) -> None:
+        html = """<article class="day-desc">
+          <h2>--- Day 4: Bingo ---</h2>
+          <p>Row: <code><em>14 21 17 24 4</em></code> and score <code>188 * 24 = <em>4512</em></code>.</p>
+          <pre><code>22 13 17 <em>11</em>  0\n</code></pre>
+        </article>"""
+        problem_md, blocks = aoc.parse_problem_html(html)
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual(blocks[0].text, "22 13 17 11  0\n")
+        self.assertIn("**`14 21 17 24 4`**", problem_md)
+        self.assertIn("`188 * 24 = `**`4512`**", problem_md)
+        self.assertIn("```aoc\n22 13 17 <b>11</b>  0\n```", problem_md)
+
+        ansi = aoc.render_problem_ansi(problem_md)
+        self.assertNotIn("<b>", ansi)
+        self.assertNotIn("```", ansi)
+        self.assertIn("\033[1;36m--- Day 4: Bingo ---\033[0m", ansi)
+        self.assertIn("\033[1;33m11\033[0m", ansi)
+        self.assertIn("\033[1;33m4512\033[0m", ansi)
 
 
 class TargetResolutionTests(unittest.TestCase):
@@ -259,7 +281,8 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIn("no session configured", err_buf.getvalue())
 
         pdir = self.root / "2025" / "p4"
-        self.assertTrue((pdir / "problem.txt").is_file())
+        self.assertTrue((pdir / "problem.md").is_file())
+        self.assertFalse((pdir / "problem.txt").exists())
         self.assertTrue((pdir / "example-input.txt").is_file())
         self.assertTrue((pdir / "p1.py").is_file())
         self.assertTrue((pdir / "p2.py").is_file())
@@ -290,7 +313,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertEqual(mocked.call_count, 2)
 
-            self.assertIn("--- Part Two ---", (pdir / "problem.txt").read_text())
+            self.assertIn("## --- Part Two ---", (pdir / "problem.md").read_text())
             self.assertEqual((pdir / "input.txt").read_text(), "real-input\n")
             self.assertEqual((pdir / "example-input.txt").read_text(), "custom-ex\n")
             self.assertEqual((pdir / "p1.py").read_text(), "# custom p1\n")
@@ -485,14 +508,31 @@ class WorkflowTests(unittest.TestCase):
         (pdir / "problem.txt").write_text("--- Day 7 ---\nHello\n", encoding="utf-8")
 
         out = io.StringIO()
-        with redirect_stdout(out):
-            rc = aoc.cmd_problem(
-                self.parser.parse_args(["problem"]),
-                repo_root=self.root,
-                cwd=pdir,
-            )
+        with mock.patch.object(aoc, "color_enabled", return_value=False):
+            with redirect_stdout(out):
+                rc = aoc.cmd_problem(
+                    self.parser.parse_args(["problem"]),
+                    repo_root=self.root,
+                    cwd=pdir,
+                )
         self.assertEqual(rc, 0)
         self.assertEqual(out.getvalue(), "--- Day 7 ---\nHello\n")
+
+        # problem.md takes precedence over problem.txt and --open invokes editor
+        (pdir / "problem.md").write_text("## --- Day 7 ---\n**Bold**\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"EDITOR": "nvim"}, clear=False):
+            with mock.patch.object(
+                aoc.subprocess,
+                "run",
+                return_value=aoc.subprocess.CompletedProcess(["nvim"], 0),
+            ) as run_mock:
+                rc = aoc.cmd_problem(
+                    self.parser.parse_args(["problem", "--open"]),
+                    repo_root=self.root,
+                    cwd=pdir,
+                )
+        self.assertEqual(rc, 0)
+        run_mock.assert_called_once_with(["nvim", str(pdir / "problem.md")], check=False)
 
         out = io.StringIO()
         with mock.patch.object(aoc, "fetch_url", return_value=PART1_HTML):
@@ -573,7 +613,7 @@ class WorkflowTests(unittest.TestCase):
                 )
         self.assertEqual(rc, 0)
         self.assertFalse((jdir / "p1.py").exists())
-        self.assertIn("--- Part Two ---", (jdir / "problem.txt").read_text(encoding="utf-8"))
+        self.assertIn("## --- Part Two ---", (jdir / "problem.md").read_text(encoding="utf-8"))
 
         # Go scaffold
         go_args = self.parser.parse_args(["pull", "2025", "10", "-l", "go", "--no-input"])
