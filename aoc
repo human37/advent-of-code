@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import getpass
 import html as html_lib
+import json
 from html.parser import HTMLParser
 import os
 from pathlib import Path
@@ -21,9 +22,12 @@ import textwrap
 import time
 from typing import Any
 import urllib.error
+import urllib.parse
 import urllib.request
 
 REPO_ROOT = Path(__file__).resolve().parent
+NVIM_PROBLEM_LUA = REPO_ROOT / "nvim" / "problem.lua"
+EMPHASIS_FILE = ".problem.emphasis.json"
 USER_AGENT = "github.com/human37/advent-of-code (ammonx9@gmail.com)"
 SESSION_FILE = Path.home() / ".config" / "aoc" / "session"
 EST_TZ = timezone(timedelta(hours=-5))
@@ -880,6 +884,81 @@ def parse_problem_html(html: str) -> tuple[str, list[CodeBlock]]:
     return body + "\n", parser.code_blocks
 
 
+EmphasisSpan = tuple[int, int, int]  # 0-based line, start byte, end byte
+
+
+def split_emphasis(markdown_text: str) -> tuple[str, list[EmphasisSpan]]:
+    """Strip the <b> markers from ```aoc fences and return where they were."""
+    lines = markdown_text.split("\n")
+    spans: list[EmphasisSpan] = []
+    fence: str | None = None
+    for i, line in enumerate(lines):
+        if fence is None:
+            if line.startswith("```"):
+                fence = "aoc" if line.strip() == "```aoc" else "other"
+                if fence == "aoc":
+                    lines[i] = "```"
+        elif line.strip() == "```":
+            fence = None
+        elif fence == "aoc":
+            clean = bytearray()
+            depth = 0
+            start = 0
+            for token in re.split(r"(</?b>)", line):
+                if token == "<b>":
+                    if depth == 0:
+                        start = len(clean)
+                    depth += 1
+                elif token == "</b>" and depth > 0:
+                    depth -= 1
+                    if depth == 0 and len(clean) > start:
+                        spans.append((i, start, len(clean)))
+                else:
+                    clean += token.encode("utf-8")
+            lines[i] = clean.decode("utf-8")
+    return "\n".join(lines), spans
+
+
+def read_emphasis(problem_file: Path) -> list[EmphasisSpan]:
+    try:
+        raw = json.loads((problem_file.parent / EMPHASIS_FILE).read_text(encoding="utf-8"))
+        return [(int(line), int(start), int(end)) for line, start, end in raw]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def write_problem(problem_file: Path, markdown_text: str) -> None:
+    """Save clean Markdown, with the emphasised spans in a sidecar file."""
+    clean, spans = split_emphasis(markdown_text)
+    problem_file.write_text(clean, encoding="utf-8")
+    emphasis_file = problem_file.parent / EMPHASIS_FILE
+    if spans:
+        emphasis_file.write_text(json.dumps(spans) + "\n", encoding="utf-8")
+    else:
+        emphasis_file.unlink(missing_ok=True)
+
+
+def nvim_plugin_link() -> Path:
+    data_home = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    return data_home / os.environ.get("NVIM_APPNAME", "nvim") / "site" / "plugin" / "aoc_problem.lua"
+
+
+def install_nvim_plugin() -> None:
+    """Link nvim/problem.lua into Neovim so problem.md is highlighted however it is opened."""
+    link = nvim_plugin_link()
+    try:
+        if link.is_symlink() and link.resolve() == NVIM_PROBLEM_LUA.resolve():
+            return
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if link.is_symlink():
+            link.unlink()
+        link.symlink_to(NVIM_PROBLEM_LUA)
+    except OSError as exc:
+        print(f"Could not install Neovim highlighting at {link}: {exc}", file=sys.stderr)
+        return
+    print(f"Installed Neovim highlighting: {link}", file=sys.stderr)
+
+
 def pick_example_block(
     blocks: list[CodeBlock],
     explicit_index: int | None = None,
@@ -1111,11 +1190,20 @@ def build_run_command(entry: SolutionEntry, pdir: Path, input_path: Path) -> lis
     raise AocError(f"Unsupported language: {entry.lang}")
 
 
-def fetch_url(url: str, session: str | None = None) -> str:
+def fetch_url(
+    url: str,
+    session: str | None = None,
+    data: dict[str, str] | None = None,
+) -> str:
+    """GET url, or POST it as a form when data is given."""
     headers = {"User-Agent": USER_AGENT}
     if session:
         headers["Cookie"] = f"session={session}"
-    req = urllib.request.Request(url, headers=headers)
+    body = None
+    if data is not None:
+        body = urllib.parse.urlencode(data).encode("utf-8")
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    req = urllib.request.Request(url, data=body, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
             charset = resp.headers.get_content_charset() or "utf-8"
@@ -1310,7 +1398,8 @@ def cmd_pull(
     problem_file = pdir / "problem.md"
     legacy_problem_file = pdir / "problem.txt"
     existed = problem_file.exists() or legacy_problem_file.exists()
-    problem_file.write_text(problem_text, encoding="utf-8")
+    write_problem(problem_file, problem_text)
+    install_nvim_plugin()
     if legacy_problem_file.is_file():
         legacy_problem_file.unlink()
     statuses.append(("problem.md", "updated" if existed else "created"))
@@ -1530,11 +1619,198 @@ def cmd_run(
     return overall_rc
 
 
-def render_problem_ansi(markdown_text: str) -> str:
+ANSWER_LINE_RE = re.compile(r"^Part\s+[12]\b[^:]*:\s*(.*)$")
+SOLVED_ANSWER_RE = re.compile(r"Your puzzle answer was <code>(.*?)</code>", re.DOTALL)
+
+
+def extract_answer(stdout: str) -> str | None:
+    """Answer printed by a solution: the last non-empty line, minus a 'Part N (...):' prefix."""
+    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    if not lines:
+        return None
+    match = ANSWER_LINE_RE.match(lines[-1])
+    answer = (match.group(1) if match else lines[-1]).strip()
+    if not answer or answer in ("None", "null", "<nil>"):
+        return None
+    return answer
+
+
+def solved_answers(puzzle_html: str) -> list[str]:
+    """Accepted answers shown on a puzzle page, in part order."""
+    return [html_lib.unescape(a).strip() for a in SOLVED_ANSWER_RE.findall(puzzle_html)]
+
+
+def classify_submission(response_html: str) -> tuple[str, str]:
+    """Return (status, message) for the page AoC sends back after an answer POST.
+
+    status is one of: correct, wrong, wait, wrong_level, unknown.
+    """
+    match = re.search(r"<article[^>]*>(.*?)</article>", response_html, re.DOTALL)
+    raw = match.group(1) if match else response_html
+    text = re.sub(r"\s+", " ", html_lib.unescape(re.sub(r"<[^>]+>", "", raw))).strip()
+    text = re.sub(r"\s*\[(?:Return|Continue)[^\]]*\]", "", text).strip()
+
+    if "That's the right answer" in text:
+        return "correct", text
+    if "That's not the right answer" in text:
+        return "wrong", text
+    if "You gave an answer too recently" in text:
+        return "wait", text
+    if "You don't seem to be solving the right level" in text:
+        return "wrong_level", text
+    return "unknown", text
+
+
+def compute_answer(
+    target: ProblemTarget,
+    pdir: Path,
+    part: int,
+    lang: str | None,
+) -> str:
+    """Run the part's solution against input.txt and return the answer it prints."""
+    entries = [e for e in discover_solutions(pdir, lang=lang) if e.part == part]
+    if not entries:
+        raise AocError(
+            f"No Part {part} solution found in {pdir}. Pass the answer with -a/--answer."
+        )
+    if len(entries) > 1:
+        langs = ", ".join(e.lang for e in entries)
+        raise AocError(f"Part {part} has solutions in several languages ({langs}). Pick one with -l.")
+    entry = entries[0]
+
+    input_path = pdir / "input.txt"
+    if not input_path.is_file():
+        raise AocError(f"Missing {input_path}. Run 'aoc pull {target.year} {target.day}' first.")
+
+    cmd = build_run_command(entry, pdir, input_path)
+    print(style(f"=== {target.label()} :: {entry.display_name} [{input_path.name}] ===", "1;36"))
+    sys.stdout.flush()
+    env = {**os.environ, "AOC_INPUT": str(input_path)}
+    proc = subprocess.run(cmd, cwd=pdir, env=env, check=False, stdout=subprocess.PIPE, text=True)
+    sys.stdout.write(proc.stdout)
+    sys.stdout.flush()
+    if proc.returncode != 0:
+        raise AocError(f"{entry.display_name} exited with status {proc.returncode}; nothing submitted.")
+
+    answer = extract_answer(proc.stdout)
+    if answer is None:
+        raise AocError(
+            f"{entry.display_name} did not print an answer (its last output line is used). "
+            "Nothing submitted."
+        )
+    return answer
+
+
+def cmd_submit(
+    args: argparse.Namespace,
+    *,
+    repo_root: Path = REPO_ROOT,
+    cwd: Path | None = None,
+    session_file: Path | None = None,
+) -> int:
+    """Submit an answer and report the verdict. Exit 0 = correct, 1 = wrong, 2 = not judged."""
+    work_cwd = cwd or Path.cwd()
+    pos = normalize_target_args(args.target, args.year, args.day)
+    target = resolve_target(repo_root, work_cwd, pos, mode="run")
+    pdir = target.problem_dir(repo_root)
+
+    if args.part is not None:
+        if (args.part == 1 and args.part2) or (args.part == 2 and args.part1):
+            raise AocError("Conflicting part flags: -p/--part disagrees with -1/-2.")
+        part: int | None = args.part
+    elif args.part1 and args.part2:
+        raise AocError("Submit one part at a time: pass -1 or -2, not both.")
+    else:
+        part = 1 if args.part1 else 2 if args.part2 else None
+
+    session, _source = load_session(repo_root, session_file)
+    if session is None:
+        raise AocError("No session cookie configured. Run 'aoc auth' first.")
+
+    base_url = f"https://adventofcode.com/{target.year}/day/{target.day}"
+    page = fetch_url(base_url, session=session)
+    if extract_logged_in_user(page) is None:
+        raise AocError("Session cookie is invalid or expired. Run 'aoc auth' with a fresh one.")
+    solved = solved_answers(page)
+
+    if part is None:
+        if len(solved) >= 2:
+            print(f"{target.label()}: both parts are already solved ({solved[0]}, {solved[1]}).")
+            return 0
+        part = len(solved) + 1
+    if part == 2 and not solved:
+        raise AocError(f"{target.label()}: solve Part 1 before submitting Part 2.")
+
+    if args.answer is not None:
+        answer = args.answer.strip()
+        if not answer:
+            raise AocError("Answer is empty.")
+    else:
+        if not pdir.is_dir():
+            raise AocError(
+                f"Problem directory not found: {pdir}. Run 'aoc pull {target.year} {target.day}' first."
+            )
+        answer = compute_answer(target, pdir, part, normalize_language(args.lang) if args.lang else None)
+
+    label = f"{target.label()} Part {part}"
+
+    if part <= len(solved):
+        # Already solved: judge locally so we never spend a guess on it.
+        accepted = solved[part - 1]
+        if answer == accepted:
+            print(style(f"Correct: {answer} matches your accepted answer for {label}.", "1;32"))
+            return 0
+        print(style(f"Incorrect: {answer} is not your accepted answer for {label} ({accepted}).", "1;31"))
+        return 1
+
+    if not args.yes and is_interactive():
+        reply = input(f"Submit {answer} for {label}? [Y/n] ").strip().lower()
+        if reply not in ("", "y", "yes"):
+            print("Cancelled.")
+            return 2
+
+    response = fetch_url(
+        f"{base_url}/answer",
+        session=session,
+        data={"level": str(part), "answer": answer},
+    )
+    status, message = classify_submission(response)
+
+    if status == "correct":
+        print(style(f"Correct! {answer} is the right answer for {label}.", "1;32"))
+        if part == 1 and target.day != 25:
+            print(f"Run 'aoc pull {target.year} {target.day}' to fetch Part 2.")
+        return 0
+    if status == "wrong":
+        hint = ""
+        if "too high" in message:
+            hint = " (too high)"
+        elif "too low" in message:
+            hint = " (too low)"
+        print(style(f"Incorrect: {answer} is not the right answer for {label}{hint}.", "1;31"))
+        wait = re.search(r"[Pp]lease wait (.+?) before trying again", message)
+        if wait:
+            print(f"Wait {wait.group(1)} before trying again.")
+        return 1
+    if status == "wait":
+        left = re.search(r"You have (.+?) left to wait", message)
+        suffix = f": {left.group(1)} left to wait" if left else ""
+        print(style(f"Not judged: you answered too recently{suffix}.", "1;33"))
+        return 2
+    print(style(f"Not judged: {message}", "1;33"))
+    return 2
+
+
+def render_problem_ansi(markdown_text: str, spans: list[EmphasisSpan] | None = None) -> str:
     """Render AoC problem Markdown with ANSI styling for terminal viewing."""
+    markdown_text, inline_spans = split_emphasis(markdown_text)
+    line_spans: dict[int, list[tuple[int, int]]] = {}
+    for line_no, start, end in [*inline_spans, *(spans or [])]:
+        line_spans.setdefault(line_no, []).append((start, end))
+
     out_lines: list[str] = []
     in_fence = False
-    for line in markdown_text.splitlines():
+    for line_no, line in enumerate(markdown_text.splitlines()):
         stripped = line.strip()
         if not in_fence and stripped.startswith("```"):
             in_fence = True
@@ -1545,8 +1821,14 @@ def render_problem_ansi(markdown_text: str) -> str:
                 in_fence = False
                 out_lines.append(f"\033[2m{'─' * 60}\033[0m")
                 continue
-            rendered = re.sub(r"<b>(.*?)</b>", "\033[1;33m\\1\033[0m", line)
-            out_lines.append(rendered)
+            raw = line.encode("utf-8")
+            rendered = b""
+            pos = 0
+            for start, end in sorted(line_spans.get(line_no, [])):
+                if pos <= start < end <= len(raw):
+                    rendered += raw[pos:start] + b"\033[1;33m" + raw[start:end] + b"\033[0m"
+                    pos = end
+            out_lines.append((rendered + raw[pos:]).decode("utf-8", errors="replace"))
             continue
 
         if stripped == "---":
@@ -1594,12 +1876,13 @@ def cmd_problem(
     if getattr(args, "open", False):
         editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or shutil.which("nvim") or "nvim"
         cmd = shlex.split(editor) + [str(problem_file)]
+        install_nvim_plugin()
         proc = subprocess.run(cmd, check=False)
         return proc.returncode
 
     content = problem_file.read_text(encoding="utf-8")
     if color_enabled() and not getattr(args, "raw", False):
-        sys.stdout.write(render_problem_ansi(content))
+        sys.stdout.write(render_problem_ansi(content, read_emphasis(problem_file)))
     else:
         sys.stdout.write(content)
     return 0
@@ -1963,6 +2246,11 @@ def cmd_menu(
                 read_preview_lines(pdir / "input.txt", 30),
             ),
             PickItem(
+                ["submit", str(target.year), str(target.day)],
+                f"submit next unsolved part [{target.label()}]",
+                "Run the next unsolved part on input.txt and submit its answer.",
+            ),
+            PickItem(
                 ["problem", str(target.year), str(target.day)],
                 f"problem                   [{target.label()}]",
                 read_preview_lines(prob_file, 35) if (prob_file := find_problem_file(pdir)) is not None else "(no problem file)",
@@ -2105,6 +2393,16 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("-i", "--input", metavar="FILE", help="Run with a custom input file path.")
     run_p.add_argument("--pick", action="store_true", help="Interactively choose puzzle, part, and input file.")
     run_p.set_defaults(handler=cmd_run)
+
+    submit_p = sub.add_parser("submit", help="Submit an answer and report whether it was correct.")
+    add_target_args(submit_p)
+    add_lang_arg(submit_p, help_text="Solution language to run (python, java, or go).")
+    submit_p.add_argument("-1", "--part1", action="store_true", help="Submit Part 1.")
+    submit_p.add_argument("-2", "--part2", action="store_true", help="Submit Part 2.")
+    submit_p.add_argument("-p", "--part", type=int, choices=(1, 2), help="Submit specific part (default: next unsolved).")
+    submit_p.add_argument("-a", "--answer", metavar="ANSWER", help="Answer to submit (default: run the solution on input.txt).")
+    submit_p.add_argument("--yes", action="store_true", help="Submit without asking for confirmation.")
+    submit_p.set_defaults(handler=cmd_submit)
 
     prob_p = sub.add_parser("problem", aliases=["show"], help="Print or open saved problem.md for a puzzle.")
     add_target_args(prob_p)

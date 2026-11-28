@@ -25,6 +25,18 @@ _loader.exec_module(aoc)
 
 EST = timezone(timedelta(hours=-5))
 
+_data_home = tempfile.TemporaryDirectory()
+
+
+def setUpModule() -> None:
+    # Keep install_nvim_plugin() out of the real Neovim data directory.
+    mock.patch.dict(os.environ, {"XDG_DATA_HOME": _data_home.name}).start()
+
+
+def tearDownModule() -> None:
+    mock.patch.stopall()
+    _data_home.cleanup()
+
 PART1_HTML = """<!DOCTYPE html>
 <html><body><main>
 <article class="day-desc">
@@ -124,6 +136,12 @@ class HtmlParsingTests(unittest.TestCase):
         self.assertIn("**`14 21 17 24 4`**", problem_md)
         self.assertIn("`188 * 24 = `**`4512`**", problem_md)
         self.assertIn("```aoc\n22 13 17 <b>11</b>  0\n```", problem_md)
+
+        clean_md, spans = aoc.split_emphasis(problem_md)
+        self.assertIn("```\n22 13 17 11  0\n```", clean_md)
+        self.assertNotIn("<b>", clean_md)
+        self.assertEqual(spans, [(clean_md.split("\n").index("22 13 17 11  0"), 9, 11)])
+        self.assertEqual(aoc.render_problem_ansi(clean_md, spans), aoc.render_problem_ansi(problem_md))
 
         ansi = aoc.render_problem_ansi(problem_md)
         self.assertNotIn("<b>", ansi)
@@ -283,6 +301,11 @@ class WorkflowTests(unittest.TestCase):
         pdir = self.root / "2025" / "p4"
         self.assertTrue((pdir / "problem.md").is_file())
         self.assertFalse((pdir / "problem.txt").exists())
+        problem_md = (pdir / "problem.md").read_text(encoding="utf-8")
+        self.assertNotIn("<b>", problem_md)
+        self.assertIn("```\n    [D]    \n", problem_md)
+        (span,) = aoc.read_emphasis(pdir / "problem.md")
+        self.assertEqual(problem_md.split("\n")[span[0]][span[1] : span[2]], "3")
         self.assertTrue((pdir / "example-input.txt").is_file())
         self.assertTrue((pdir / "p1.py").is_file())
         self.assertTrue((pdir / "p2.py").is_file())
@@ -533,6 +556,7 @@ class WorkflowTests(unittest.TestCase):
                 )
         self.assertEqual(rc, 0)
         run_mock.assert_called_once_with(["nvim", str(pdir / "problem.md")], check=False)
+        self.assertEqual(aoc.nvim_plugin_link().resolve(), aoc.NVIM_PROBLEM_LUA.resolve())
 
         out = io.StringIO()
         with mock.patch.object(aoc, "fetch_url", return_value=PART1_HTML):
@@ -892,6 +916,82 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse((pdir / "p1").exists())
         self.assertTrue((pdir / "P1.java").is_file())
 
+
+    def test_submit_verdicts_and_local_check(self) -> None:
+        user = '<div class="user">Ammon</div>'
+        unsolved = f"<html>{user}<main><article>Part 1</article></main></html>"
+        part1_done = f"<html>{user}<main><p>Your puzzle answer was <code>30</code>.</p></main></html>"
+        right = "<main><article><p>That's the right answer! <a>[Continue to Part Two]</a></p></article></main>"
+        wrong = (
+            "<main><article><p>That's not the right answer; your answer is too high. "
+            "Please wait one minute before trying again. <a>[Return to Day 5]</a></p></article></main>"
+        )
+        recent = "<main><article><p>You gave an answer too recently. You have 4m 12s left to wait.</p></article></main>"
+
+        pdir = self.root / "2025" / "p5"
+        pdir.mkdir(parents=True)
+        (pdir / "input.txt").write_text("10\n20\n", encoding="utf-8")
+        (pdir / "p1.py").write_text(
+            aoc.render_solution_template(1).replace(
+                "    # TODO: implement part 1\n    return None",
+                "    print('debug noise')\n    return sum(int(x) for x in data)",
+            ),
+            encoding="utf-8",
+        )
+        (pdir / "p2.py").write_text(aoc.render_solution_template(2), encoding="utf-8")
+
+        def run(argv: list[str], page: str, response: str | None = None):
+            calls: list[tuple[str, dict | None]] = []
+
+            def fake_fetch(url, session=None, data=None):
+                calls.append((url, data))
+                return page if data is None else response
+
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, {"AOC_SESSION": "tok"}):
+                with mock.patch.object(aoc, "fetch_url", side_effect=fake_fetch):
+                    with redirect_stdout(out):
+                        rc = aoc.cmd_submit(
+                            self.parser.parse_args(["submit", "2025", "5", *argv]),
+                            repo_root=self.root,
+                            cwd=self.root,
+                            session_file=self.session_file,
+                        )
+            return rc, out.getvalue(), calls
+
+        # Next unsolved part is run on input.txt; the last output line is the answer.
+        rc, out, calls = run([], unsolved, right)
+        self.assertEqual(rc, 0)
+        self.assertIn("Correct! 30", out)
+        self.assertEqual(
+            calls[-1],
+            ("https://adventofcode.com/2025/day/5/answer", {"level": "1", "answer": "30"}),
+        )
+
+        rc, out, calls = run(["-a", "99"], unsolved, wrong)
+        self.assertEqual(rc, 1)
+        self.assertIn("Incorrect: 99", out)
+        self.assertIn("(too high)", out)
+        self.assertIn("Wait one minute", out)
+
+        rc, out, _ = run(["-a", "99"], unsolved, recent)
+        self.assertEqual(rc, 2)
+        self.assertIn("4m 12s left to wait", out)
+
+        # An already-solved part is judged locally and never posted.
+        for answer, expected_rc in (("30", 0), ("31", 1)):
+            rc, out, calls = run(["-1", "-a", answer], part1_done)
+            self.assertEqual(rc, expected_rc)
+            self.assertEqual(len(calls), 1)
+
+        # Unimplemented solution, Part 2 before Part 1, and a logged-out session all refuse.
+        for argv, page in ((["-2"], part1_done), (["-2", "-a", "1"], unsolved), (["-a", "1"], "<html></html>")):
+            with self.assertRaises(aoc.AocError):
+                run(argv, page, right)
+
+        self.assertEqual(aoc.extract_answer("x\nPart 2 (input.txt): abc\n\n"), "abc")
+        self.assertEqual(aoc.extract_answer("1924\n"), "1924")
+        self.assertIsNone(aoc.extract_answer("Part 1 (input.txt): None\n"))
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,7 @@ input.txt
 .DS_Store
 problem.md
 problem.txt
+.problem.emphasis.json
 
 # Compiled binaries
 /2024/p2/solution
