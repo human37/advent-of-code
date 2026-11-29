@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -59,6 +60,7 @@ func mapLines(lines []Line) map[string]int {
 	lineMap := make(map[string]int)
 	for _, line := range lines {
 		if line.StartX == line.EndX {
+			// vertical
 			length := line.EndY - line.StartY
 			startY := line.StartY
 			for {
@@ -77,6 +79,7 @@ func mapLines(lines []Line) map[string]int {
 			}
 		}
 		if line.StartY == line.EndY {
+			// horizontal
 			length := line.EndX - line.StartX
 			startX := line.StartX
 			for {
@@ -95,7 +98,35 @@ func mapLines(lines []Line) map[string]int {
 			}
 		}
 
+		if line.StartY != line.EndY && line.StartX != line.EndX {
+			// diagnal
+			length := diagnalLen(line) + 1
+			startX := line.StartX
+			startY := line.StartY
+			for {
+				if length > 0 {
+					setCoordinate(startX, startY, lineMap)
+					length--
+					if startX == line.EndX && startY == line.EndY {
+						break
+					}
+					if line.EndX-startX > 0 {
+						startX++
+					} else {
+						startX--
+					}
+					if line.EndY-startY > 0 {
+						startY++
+					} else {
+						startY--
+					}
+				} else {
+					break
+				}
+			}
+		}
 	}
+
 	return lineMap
 }
 
@@ -103,6 +134,20 @@ func setCoordinate(x int, y int, lineMap map[string]int) {
 	key := strconv.Itoa(x) + "," + strconv.Itoa(y)
 	val := lineMap[key] + 1
 	lineMap[key] = val
+}
+
+func abs(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
+
+func diagnalLen(line Line) int {
+	a := abs(line.EndX - line.StartX)
+	b := abs(line.EndY - line.StartY)
+	c := a*a + b*b
+	return int(math.Sqrt(float64(c)))
 }
 
 func solve(lines []Line) any {
