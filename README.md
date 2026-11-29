@@ -1,13 +1,17 @@
 # advent-of-code
 
-My Advent of Code solutions + `aoc` CLI (`~/.local/bin/aoc`) for Python, Java, and Go.
+My Advent of Code solutions + `aoc` CLI for Python, Java, and Go.
 
 ## Setup
 
 ```bash
+./aoc init        # one-time setup after cloning; links this checkout into ~/.local/bin
 aoc auth          # paste session cookie from adventofcode.com (or set AOC_SESSION)
 aoc auth --check  # verify active account
 ```
+
+If `init` adds `~/.local/bin` to your shell startup file, open a new shell before running `aoc`.
+You can always run `./aoc` directly from the repository root.
 
 ## Usage
 

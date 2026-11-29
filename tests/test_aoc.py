@@ -191,6 +191,32 @@ class TargetResolutionTests(unittest.TestCase):
         self.assertIn("2025 4", str(ctx.exception))
 
 
+class InitTests(unittest.TestCase):
+    def test_init_links_checkout_and_updates_zsh_path_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            rc = home / ".zshrc"
+            rc.write_text("# existing config\n", encoding="utf-8")
+            args = aoc.build_parser().parse_args(["init"])
+            with mock.patch.dict(os.environ, {"PATH": "/usr/bin", "SHELL": "/bin/zsh"}):
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(aoc.cmd_init(args, home=home), 0)
+                    self.assertEqual(aoc.cmd_init(args, home=home), 0)
+            self.assertEqual((home / ".local/bin/aoc").resolve(), AOC_PATH)
+            self.assertEqual(rc.read_text().count('export PATH="$HOME/.local/bin:$PATH"'), 1)
+
+    def test_init_keeps_existing_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            bin_dir = home / ".local/bin"
+            bin_dir.mkdir(parents=True)
+            (bin_dir / "aoc").write_text("another command", encoding="utf-8")
+            args = aoc.build_parser().parse_args(["init"])
+            with self.assertRaises(aoc.AocError):
+                aoc.cmd_init(args, home=home)
+            self.assertEqual((bin_dir / "aoc").read_text(), "another command")
+
+
 class WorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()

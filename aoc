@@ -2351,6 +2351,59 @@ def add_lang_arg(parser: argparse.ArgumentParser, *, help_text: str) -> None:
     )
 
 
+def cmd_init(
+    args: argparse.Namespace,
+    *,
+    repo_root: Path = REPO_ROOT,
+    home: Path | None = None,
+) -> int:
+    """Link this checkout into the user's command path."""
+    home = home or Path.home()
+    bin_dir = home / ".local" / "bin"
+    link = bin_dir / "aoc"
+    source = repo_root / "aoc"
+
+    if link.is_symlink():
+        if link.resolve() != source.resolve():
+            raise AocError(f"{link} already points to {link.resolve()}; remove it first.")
+    elif link.exists():
+        raise AocError(f"{link} already exists; remove it first.")
+    else:
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(source)
+
+    print(f"Installed {link} -> {source}")
+    path_dirs = (
+        Path(p).expanduser().resolve()
+        for p in os.environ.get("PATH", "").split(os.pathsep)
+        if p
+    )
+    if bin_dir.resolve() in path_dirs:
+        print("aoc is ready to use.")
+        return 0
+
+    shell = Path(os.environ.get("SHELL", "")).name
+    if shell == "zsh":
+        rc = home / ".zshrc"
+    elif shell == "bash":
+        bash_profile = home / ".bash_profile"
+        rc = bash_profile if bash_profile.exists() else home / ".bashrc"
+    else:
+        print('Add export PATH="$HOME/.local/bin:$PATH" to your shell startup file, then open a new shell.')
+        return 0
+
+    path_line = 'export PATH="$HOME/.local/bin:$PATH"'
+    old = rc.read_text(encoding="utf-8") if rc.exists() else ""
+    if path_line not in old:
+        with rc.open("a", encoding="utf-8") as file:
+            if old and not old.endswith("\n"):
+                file.write("\n")
+            file.write(f"\n# Advent of Code CLI\n{path_line}\n")
+        print(f"Added {bin_dir} to PATH in {rc}.")
+    print("Open a new shell to use aoc.")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="aoc",
@@ -2362,6 +2415,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable fzf and use numbered terminal prompts when interactive.",
     )
     sub = parser.add_subparsers(dest="command", required=False)
+
+    init_p = sub.add_parser("init", help="Install aoc from this checkout into ~/.local/bin.")
+    init_p.set_defaults(handler=cmd_init)
 
     auth_p = sub.add_parser("auth", help="Configure or inspect your AoC session cookie.")
     auth_p.add_argument("token", nargs="?", help="Session cookie value (prompted if omitted).")
