@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -30,8 +32,50 @@ func parseInput(path string) ([]string, error) {
 }
 
 func solve(lines []string) any {
-	// TODO: implement part 2
-	return nil
+	idsmap := make(map[int]int)
+	for i := range lines {
+		id, err := strconv.Atoi(lines[i])
+		if err != nil {
+			fmt.Println("Error:", err)
+		}
+		idsmap[id]++
+	}
+
+	type kv struct {
+		Key   int
+		Value int
+	}
+
+	sol := []kv{}
+	for k, v := range idsmap {
+		sol = append(sol, kv{
+			Key:   k,
+			Value: v,
+		})
+	}
+
+	sort.Slice(sol, func(i, j int) bool {
+		return sol[i].Value < sol[j].Value
+	})
+
+	i := 0
+	highestNumCount := 3
+	ret := 1
+	for {
+		if i >= highestNumCount {
+			break
+		}
+		if i > 0 {
+			if sol[i-1] == sol[i] {
+				i++
+				continue
+			}
+		}
+		ret = ret * sol[i].Key
+		i++
+	}
+
+	return ret
 }
 
 func main() {
@@ -42,5 +86,5 @@ func main() {
 		os.Exit(1)
 	}
 	result := solve(lines)
-	fmt.Printf("Part 2 (%s): %v\n", filepath.Base(path), result)
+	fmt.Printf("Part 1 (%s): %v\n", filepath.Base(path), result)
 }
