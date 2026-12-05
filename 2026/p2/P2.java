@@ -42,13 +42,11 @@ public class P2 {
             String currentWaypoint = rearrangedProgram.getLast();
             for (int i = 0; i < program.size(); i++) {
                 int distance = distanceCalc(currentWaypoint, program.get(i));
-
                 if (distance > maxDistance) {
                     maxDistance = distance;
                     wayPointToRearrange = i;
                 }
             }
-
             rearrangedProgram.add(program.get(wayPointToRearrange));
             program.remove(wayPointToRearrange);
         }
