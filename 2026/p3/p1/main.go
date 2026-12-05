@@ -17,7 +17,16 @@ func getInputPath() string {
 	return filepath.Join("..", "input.txt")
 }
 
-func parseInput(path string) ([]string, error) {
+func printMap(m [][]string) {
+	for i := range m {
+		for j := range m[i] {
+			fmt.Printf(" %s ", m[i][j])
+		}
+		fmt.Println()
+	}
+}
+
+func parseInput(path string) ([][]string, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -26,12 +35,63 @@ func parseInput(path string) ([]string, error) {
 	if trimmed == "" {
 		return nil, nil
 	}
-	return strings.Split(trimmed, "\n"), nil
+	ret := [][]string{}
+	for _, input := range strings.Split(trimmed, "\n") {
+		ret = append(ret, strings.Split(input, ""))
+	}
+	return ret, nil
 }
 
-func solve(lines []string) any {
-	// TODO: implement part 1
-	return nil
+func coord(i int, j int) string {
+	return fmt.Sprintf("%d-%d", i, j)
+}
+
+func findSquares(si int, sj int, m [][]string) []string {
+	squares := []string{}
+	for i := si + 1; i < len(m[si]); i++ {
+		if m[i][sj] != "#" {
+			continue
+		}
+		for j := sj + 1; j < len(m); j++ {
+			if m[i][j] != "#" {
+				continue
+			}
+			if i-si != j-sj {
+				continue
+			}
+			if m[si][j] == "#" {
+				coords := fmt.Sprintf("%s %s %s %s", coord(si, sj), coord(i, sj), coord(i, j), coord(si, j))
+				squares = append(squares, coords)
+			}
+		}
+
+	}
+	return squares
+}
+
+func countUniqueSquares(squares []string) int {
+	set := make(map[string]struct{})
+	for _, square := range squares {
+		set[square] = struct{}{}
+	}
+	count := 0
+	for _ = range set {
+		count++
+	}
+	return count
+}
+
+func solve(lines [][]string) any {
+	squares := []string{}
+	for i := range lines {
+		for j := range lines[i] {
+			if lines[i][j] == "#" {
+				s := findSquares(i, j, lines)
+				squares = append(squares, s...)
+			}
+		}
+	}
+	return countUniqueSquares(squares)
 }
 
 func main() {
