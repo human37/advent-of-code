@@ -17,21 +17,51 @@ func getInputPath() string {
 	return filepath.Join("..", "input.txt")
 }
 
-func parseInput(path string) ([]string, error) {
+func parseInput(path string) (string, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	trimmed := strings.TrimRight(string(raw), "\r\n")
 	if trimmed == "" {
-		return nil, nil
+		return "", nil
 	}
-	return strings.Split(trimmed, "\n"), nil
+	return strings.ReplaceAll(trimmed, "\n", ""), nil
 }
 
-func solve(lines []string) any {
-	// TODO: implement part 2
-	return nil
+func matches(line string, sub string) (bool, string) {
+	subBytes := []byte(sub)
+	for i := range line {
+		r := i % len(subBytes)
+		if line[i] == subBytes[r] {
+			continue
+		}
+		if line[i] == '?' {
+			continue
+		}
+		if subBytes[r] == '?' {
+			subBytes[r] = line[i]
+			continue
+		}
+		return false, ""
+	}
+	return true, string(subBytes)
+}
+
+func numberOfInstructions(line string) int {
+	substr := ""
+	for i := range line {
+		substr = fmt.Sprintf("%s%c", substr, line[i])
+		if t, ss := matches(line, substr); t {
+			return len(ss)
+		}
+
+	}
+	return 0
+}
+
+func solve(line string) any {
+	return numberOfInstructions(line)
 }
 
 func main() {

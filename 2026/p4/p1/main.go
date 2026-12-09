@@ -29,9 +29,44 @@ func parseInput(path string) ([]string, error) {
 	return strings.Split(trimmed, "\n"), nil
 }
 
+func matches(line string, sub string) (bool, string) {
+	subBytes := []byte(sub)
+	for i := range line {
+		r := i % len(subBytes)
+		if line[i] == subBytes[r] {
+			continue
+		}
+		if line[i] == '?' {
+			continue
+		}
+		if subBytes[r] == '?' {
+			subBytes[r] = line[i]
+			continue
+		}
+		return false, ""
+	}
+	return true, string(subBytes)
+}
+
+func numberOfInstructions(line string) int {
+	substr := ""
+	for i := range line {
+		substr = fmt.Sprintf("%s%c", substr, line[i])
+		if t, ss := matches(line, substr); t {
+			return len(ss)
+		}
+
+	}
+	return 0
+}
+
 func solve(lines []string) any {
-	// TODO: implement part 1
-	return nil
+	sum := 0
+	for _, line := range lines {
+		sum += numberOfInstructions(line)
+	}
+
+	return sum
 }
 
 func main() {
