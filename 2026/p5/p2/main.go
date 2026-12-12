@@ -72,48 +72,48 @@ func bksp(value string) string {
 	return value[:l-1]
 }
 
-func press(button string, initial string) string {
+func press(button string, initial string) (string, bool) {
 	b := button[1 : len(button)-1]
+	r := ""
 	if len(b) == 1 {
-		return a(initial, b)
+		r = a(initial, b)
+	} else if b[0] == '*' {
+		r = starA(initial, b[1:])
+	} else if b[0] == '/' {
+		r = divideA(initial, b[1:])
+	} else if b == "oct" {
+		r = octal(initial)
+	} else if b == "bksp" {
+		r = bksp(initial)
+	} else {
+		r = aToB(initial, string(b[0]), string(b[3]))
 	}
-	if b[0] == '*' {
-		return starA(initial, b[1:])
+	if len(r) > 4 {
+		return initial, true
 	}
-	if b[0] == '/' {
-		return divideA(initial, b[1:])
+	return r, false
+}
+
+func pressAll(numbers map[string]string, buttons []string, initial string) {
+	if _, exists := numbers[initial]; exists {
+		return
 	}
-	if b == "oct" {
-		return octal(initial)
+	for i := range buttons {
+		r, done := press(buttons[i], initial)
+		if done {
+			numbers[r] = "visited"
+		} else {
+			numbers[initial] = "visited"
+			pressAll(numbers, buttons, r)
+		}
 	}
-	if b == "bksp" {
-		return bksp(initial)
-	}
-	return aToB(initial, string(b[0]), string(b[3]))
 }
 
 func solve(lines []string) any {
 	numbers := make(map[string]string)
 	initial := "0"
-	for i := range lines {
-		initial = "0"
-		button := lines[i]
-		initial = press(button, initial)
-		numbers[initial] = button
-		for j := range lines {
-			initial = "0"
-			initial = press(lines[i], initial)
-			initial = press(lines[j], initial)
-			numbers[initial] = lines[i] + lines[j]
-			for k := range lines {
-				initial = "0"
-				initial = press(lines[i], initial)
-				initial = press(lines[j], initial)
-				initial = press(lines[k], initial)
-				numbers[initial] = lines[i] + lines[j] + lines[k]
-			}
-		}
-	}
+	pressAll(numbers, lines, initial)
+
 	sum := 0
 	for key := range numbers {
 		v, _ := strconv.Atoi(key)
@@ -130,5 +130,5 @@ func main() {
 		os.Exit(1)
 	}
 	result := solve(lines)
-	fmt.Printf("Part 1 (%s): %v\n", filepath.Base(path), result)
+	fmt.Printf("Part 2 (%s): %v\n", filepath.Base(path), result)
 }
